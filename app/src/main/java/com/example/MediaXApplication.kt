@@ -13,6 +13,7 @@ import com.example.data.local.MediaXPreferences
 import com.example.domain.download.DownloadQueueManager
 import com.example.domain.engine.EngineCoordinator
 import com.example.domain.scanner.WebpageMediaScanner
+import com.example.player.MediaXPlaybackController
 import com.example.service.MediaRecoveryWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,7 @@ class AppContainer(context: Context) {
         runtimeManager = runtimeManager,
         termuxTaskController = termuxTaskController
     )
+    val playbackController = MediaXPlaybackController(context)
 }
 
 class MediaXApplication : Application() {

@@ -7,11 +7,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
@@ -53,6 +55,9 @@ import androidx.navigation.compose.rememberNavController
 import com.example.data.local.entity.DownloadStatus
 import com.example.ui.MediaXViewModel
 import com.example.ui.components.ResolutionSelectorSheet
+import com.example.ui.player.FullScreenAudioPlayerScreen
+import com.example.ui.player.MiniAudioPlayerBar
+import com.example.ui.player.VideoPlayerScreen
 import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.EnginesScreen
 import com.example.ui.screens.HomeScreen
@@ -71,6 +76,8 @@ import kotlinx.serialization.Serializable
 @Serializable object SettingsRoute
 @Serializable object TerminalRoute
 @Serializable object TermuxWizardRoute
+@Serializable object VideoPlayerRoute
+@Serializable object AudioPlayerRoute
 
 private data class TopLevelTab(
     val labelRes: Int,
@@ -154,6 +161,7 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
     val terminalPath by viewModel.terminalPath.collectAsStateWithLifecycle()
     val logsDialog by viewModel.engineLogsDialog.collectAsStateWithLifecycle()
     val activeResolutionBundle by viewModel.activeResolutionBundle.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
 
     var wizardPromptedOnce by remember { mutableStateOf(false) }
 
@@ -166,6 +174,18 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
     LaunchedEffect(Unit) {
         viewModel.navigateToScannerEvents.collect {
             navController.navigate(ScannerRoute) { launchSingleTop = true }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.openVideoPlayerEvents.collect {
+            navController.navigate(VideoPlayerRoute) { launchSingleTop = true }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.openAudioPlayerEvents.collect {
+            navController.navigate(AudioPlayerRoute) { launchSingleTop = true }
         }
     }
 
@@ -196,52 +216,74 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
         )
     }
 
+    val isFullScreenPlayerRoute = currentDest?.hasRoute(VideoPlayerRoute::class) == true ||
+        currentDest?.hasRoute(AudioPlayerRoute::class) == true
+
     val showBottomBar = currentDest?.hasRoute(TerminalRoute::class) != true &&
-        currentDest?.hasRoute(TermuxWizardRoute::class) != true
+        currentDest?.hasRoute(TermuxWizardRoute::class) != true &&
+        !isFullScreenPlayerRoute
+
+    val showMiniAudioPlayer = showBottomBar &&
+        playbackState.currentItem != null &&
+        playbackState.currentItem?.isVideo == false
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = if (isFullScreenPlayerRoute) WindowInsets(0) else WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
             if (showBottomBar) {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    windowInsets = WindowInsets.navigationBars
-                ) {
-                    tabs.forEach { tab ->
-                        val selected = when (tab.route) {
-                            is HomeRoute -> currentDest?.hasRoute(HomeRoute::class) == true
-                            is ScannerRoute -> currentDest?.hasRoute(ScannerRoute::class) == true
-                            is DownloadsRoute -> currentDest?.hasRoute(DownloadsRoute::class) == true
-                            is EnginesRoute -> currentDest?.hasRoute(EnginesRoute::class) == true
-                            is SettingsRoute -> currentDest?.hasRoute(SettingsRoute::class) == true
-                            else -> false
-                        }
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = {
-                                navController.navigate(tab.route) {
-                                    popUpTo(navController.graph.findStartDestination().id) {
-                                        saveState = true
-                                    }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
+                Column {
+                    if (showMiniAudioPlayer) {
+                        MiniAudioPlayerBar(
+                            state = playbackState,
+                            onExpand = {
+                                navController.navigate(AudioPlayerRoute) { launchSingleTop = true }
                             },
-                            modifier = Modifier.testTag(tab.testTag),
-                            icon = {
-                                val iconVec = if (selected) tab.selectedIcon else tab.unselectedIcon
-                                if (tab.route is DownloadsRoute && activeDownloads.isNotEmpty()) {
-                                    BadgedBox(badge = { Badge { Text("${activeDownloads.size}") } }) {
+                            onTogglePlayPause = viewModel::togglePlayPause,
+                            onSkipNext = viewModel::skipToNext,
+                            onSkipPrevious = viewModel::skipToPrevious,
+                            onDismiss = viewModel::stopMiniPlayer
+                        )
+                    }
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        windowInsets = WindowInsets.navigationBars
+                    ) {
+                        tabs.forEach { tab ->
+                            val selected = when (tab.route) {
+                                is HomeRoute -> currentDest?.hasRoute(HomeRoute::class) == true
+                                is ScannerRoute -> currentDest?.hasRoute(ScannerRoute::class) == true
+                                is DownloadsRoute -> currentDest?.hasRoute(DownloadsRoute::class) == true
+                                is EnginesRoute -> currentDest?.hasRoute(EnginesRoute::class) == true
+                                is SettingsRoute -> currentDest?.hasRoute(SettingsRoute::class) == true
+                                else -> false
+                            }
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = {
+                                    navController.navigate(tab.route) {
+                                        popUpTo(navController.graph.findStartDestination().id) {
+                                            saveState = true
+                                        }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                modifier = Modifier.testTag(tab.testTag),
+                                icon = {
+                                    val iconVec = if (selected) tab.selectedIcon else tab.unselectedIcon
+                                    if (tab.route is DownloadsRoute && activeDownloads.isNotEmpty()) {
+                                        BadgedBox(badge = { Badge { Text("${activeDownloads.size}") } }) {
+                                            Icon(iconVec, contentDescription = stringResource(tab.labelRes))
+                                        }
+                                    } else {
                                         Icon(iconVec, contentDescription = stringResource(tab.labelRes))
                                     }
-                                } else {
-                                    Icon(iconVec, contentDescription = stringResource(tab.labelRes))
-                                }
-                            },
-                            label = { Text(stringResource(tab.labelRes), maxLines = 1) }
-                        )
+                                },
+                                label = { Text(stringResource(tab.labelRes), maxLines = 1) }
+                            )
+                        }
                     }
                 }
             }
@@ -250,7 +292,7 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(if (isFullScreenPlayerRoute) androidx.compose.foundation.layout.PaddingValues(0.dp) else innerPadding)
         ) {
             NavHost(navController = navController, startDestination = HomeRoute) {
                 composable<HomeRoute> {
@@ -317,9 +359,11 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         onRetryTask = viewModel::retryTask,
                         onSwitchEngine = viewModel::switchTaskEngineAndRetry,
                         onOpenFile = viewModel::openDownloadedFile,
+                        onPlayTaskInApp = viewModel::playTaskInApp,
                         onSaveTaskToGallery = viewModel::saveTaskToGallery,
                         onSaveHistoryToGallery = viewModel::saveHistoryToGallery,
                         onOpenHistoryEntry = viewModel::openHistoryEntry,
+                        onPlayHistoryInApp = viewModel::playHistoryInApp,
                         onDeleteHistoryEntry = viewModel::deleteHistoryEntry,
                         onSaveAllToGallery = viewModel::saveAllInAppToGallery,
                         onPauseAll = viewModel::pauseAllDownloads,
@@ -414,6 +458,44 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         onVerifySetup = viewModel::verifyTermuxEnvironment,
                         onInstallAllPackages = viewModel::installAllTermuxPackages,
                         onInstallSelectedPackages = viewModel::installSelectedTermuxPackages
+                    )
+                }
+
+                composable<VideoPlayerRoute> {
+                    VideoPlayerScreen(
+                        player = viewModel.playerInstance,
+                        state = playbackState,
+                        onBack = { navController.popBackStack() },
+                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onSeekTo = viewModel::seekTo,
+                        onSeekBy = viewModel::seekBy,
+                        onSkipNext = viewModel::skipToNext,
+                        onSkipPrevious = viewModel::skipToPrevious,
+                        onCycleAspectRatio = viewModel::cycleAspectRatio,
+                        onSelectSpeed = viewModel::setPlaybackSpeed,
+                        onSetSleepTimer = viewModel::setSleepTimer,
+                        onAdjustAudioDelay = viewModel::adjustAudioDelay,
+                        onResetAudioDelay = viewModel::resetAudioDelay,
+                        onAdjustSubtitleDelay = viewModel::adjustSubtitleDelay,
+                        onResetSubtitleDelay = viewModel::resetSubtitleDelay,
+                        onSelectAudioTrack = viewModel::selectAudioTrack,
+                        onSelectSubtitleTrack = viewModel::selectSubtitleTrack
+                    )
+                }
+
+                composable<AudioPlayerRoute> {
+                    FullScreenAudioPlayerScreen(
+                        state = playbackState,
+                        onCollapse = { navController.popBackStack() },
+                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onSeekTo = viewModel::seekTo,
+                        onSkipNext = viewModel::skipToNext,
+                        onSkipPrevious = viewModel::skipToPrevious,
+                        onToggleShuffle = viewModel::toggleShuffle,
+                        onCycleRepeat = viewModel::cycleRepeatMode,
+                        onSelectQueueIndex = viewModel::playQueueIndex,
+                        onSelectSpeed = viewModel::setPlaybackSpeed,
+                        onSetSleepTimer = viewModel::setSleepTimer
                     )
                 }
             }

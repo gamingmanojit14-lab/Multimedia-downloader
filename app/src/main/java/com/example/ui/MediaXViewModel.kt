@@ -29,9 +29,15 @@ import com.example.data.local.entity.MediaFormatEntity
 import com.example.data.local.entity.MediaItemEntity
 import com.example.data.local.entity.RuntimeConfigurationEntity
 import com.example.data.local.entity.WebpageScanEntity
+import androidx.media3.common.Player
 import com.example.domain.media.StreamMode
 import com.example.domain.scanner.DiscoveredMediaBundle
 import com.example.domain.scanner.ScanProgressUpdate
+import com.example.player.PlayableMediaItem
+import com.example.player.PlayerAudioTrack
+import com.example.player.PlayerSubtitleTrack
+import com.example.player.PlayerUiState
+import com.example.player.isAudioCategoryOrFormat
 import com.example.ui.components.VideoDownloadConfig
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,6 +78,11 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     private val queueManager = container.downloadQueueManager
     private val engineCoordinator = container.engineCoordinator
     private val terminalExecutor = container.terminalExecutor
+    private val playbackController = container.playbackController
+
+    val playbackState: StateFlow<PlayerUiState> = playbackController.uiState
+    val playerInstance: Player?
+        get() = playbackController.player
 
     val isRuntimeInitialized: StateFlow<Boolean> = prefs.isRuntimeInitialized
         .combine(runtime.bootstrapState) { savedInit, bootState ->
@@ -160,6 +171,12 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _navigateToScannerEvents = MutableSharedFlow<Unit>()
     val navigateToScannerEvents = _navigateToScannerEvents.asSharedFlow()
+
+    private val _openVideoPlayerEvents = MutableSharedFlow<Unit>()
+    val openVideoPlayerEvents = _openVideoPlayerEvents.asSharedFlow()
+
+    private val _openAudioPlayerEvents = MutableSharedFlow<Unit>()
+    val openAudioPlayerEvents = _openAudioPlayerEvents.asSharedFlow()
 
     private val _activeResolutionBundle = MutableStateFlow<DiscoveredMediaBundle?>(null)
     val activeResolutionBundle: StateFlow<DiscoveredMediaBundle?> = _activeResolutionBundle.asStateFlow()
@@ -937,6 +954,126 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
         openMediaTarget(rawPath = entry.filePath, uriStr = entry.mediaStoreUri)
     }
 
+    fun playTaskInApp(task: DownloadTaskEntity) {
+        val catUpper = task.category.uppercase()
+        val fmtUpper = task.selectedContainer.uppercase()
+        if (catUpper == MediaCategory.IMAGE.name || fmtUpper in IMAGE_EXTENSIONS) {
+            openDownloadedFile(task)
+            return
+        }
+        val isAudio = isAudioCategoryOrFormat(catUpper) || isAudioCategoryOrFormat(fmtUpper) ||
+            task.streamMode == StreamMode.AUDIO_ONLY.name
+        val completedSameKind = allTasks.value.filter { candidate ->
+            candidate.status == DownloadStatus.COMPLETED.name &&
+                candidate.category.uppercase() != MediaCategory.IMAGE.name &&
+                candidate.selectedContainer.uppercase() !in IMAGE_EXTENSIONS &&
+                isTaskAudio(candidate) == isAudio
+        }
+        val queueSources = completedSameKind.ifEmpty { listOf(task) }
+        val startIdx = queueSources.indexOfFirst { it.taskId == task.taskId }.coerceAtLeast(0)
+        val queueItems = queueSources.mapNotNull { it.toPlayableMediaItem(isAudio) }
+        if (queueItems.isEmpty()) {
+            openDownloadedFile(task)
+            return
+        }
+        val safeIdx = queueItems.indexOfFirst { it.id == task.taskId }.takeIf { it >= 0 } ?: startIdx.coerceIn(0, queueItems.lastIndex)
+        playbackController.playQueue(queueItems, safeIdx)
+        viewModelScope.launch {
+            if (isAudio) _openAudioPlayerEvents.emit(Unit) else _openVideoPlayerEvents.emit(Unit)
+        }
+    }
+
+    fun playHistoryInApp(entry: DownloadHistoryEntity) {
+        val fmtUpper = entry.format.uppercase()
+        val linkedTask = allTasks.value.firstOrNull { it.taskId == entry.taskId }
+        val isImage = linkedTask?.category?.uppercase() == MediaCategory.IMAGE.name || fmtUpper in IMAGE_EXTENSIONS
+        if (isImage) {
+            openHistoryEntry(entry)
+            return
+        }
+        val isAudio = isAudioCategoryOrFormat(fmtUpper) || (linkedTask?.let { isTaskAudio(it) } == true)
+        val tasksById = allTasks.value.associateBy { it.taskId }
+        val sameKindEntries = downloadHistory.value.filter { candidate ->
+            val candFmt = candidate.format.uppercase()
+            val candTask = tasksById[candidate.taskId]
+            val candImage = candTask?.category?.uppercase() == MediaCategory.IMAGE.name || candFmt in IMAGE_EXTENSIONS
+            if (candImage) return@filter false
+            val candAudio = isAudioCategoryOrFormat(candFmt) || (candTask?.let { isTaskAudio(it) } == true)
+            candAudio == isAudio
+        }
+        val queueEntries = sameKindEntries.ifEmpty { listOf(entry) }
+        val queueItems = queueEntries.mapNotNull { cand ->
+            val candTask = tasksById[cand.taskId]
+            cand.toPlayableMediaItem(isAudio = isAudio, artworkUri = candTask?.thumbnailUrl, subtitle = candTask?.sourceDomain ?: cand.format)
+        }
+        if (queueItems.isEmpty()) {
+            openHistoryEntry(entry)
+            return
+        }
+        val safeIdx = queueItems.indexOfFirst { it.id == entry.historyId }.coerceAtLeast(0)
+        playbackController.playQueue(queueItems, safeIdx)
+        viewModelScope.launch {
+            if (isAudio) _openAudioPlayerEvents.emit(Unit) else _openVideoPlayerEvents.emit(Unit)
+        }
+    }
+
+    fun togglePlayPause() = playbackController.togglePlayPause()
+    fun seekTo(positionMs: Long) = playbackController.seekTo(positionMs)
+    fun seekBy(deltaMs: Long) = playbackController.seekBy(deltaMs)
+    fun skipToNext() = playbackController.skipToNext()
+    fun skipToPrevious() = playbackController.skipToPrevious()
+    fun playQueueIndex(index: Int) = playbackController.playQueueIndex(index)
+    fun setPlaybackSpeed(speed: Float) = playbackController.setPlaybackSpeed(speed)
+    fun cycleAspectRatio() = playbackController.cycleAspectRatioMode()
+    fun toggleShuffle() = playbackController.toggleShuffle()
+    fun cycleRepeatMode() = playbackController.cycleRepeatMode()
+    fun setSleepTimer(minutes: Int?) = playbackController.setSleepTimer(minutes)
+    fun adjustAudioDelay(deltaMs: Long) = playbackController.adjustAudioDelay(deltaMs)
+    fun resetAudioDelay() = playbackController.resetAudioDelay()
+    fun adjustSubtitleDelay(deltaMs: Long) = playbackController.adjustSubtitleDelay(deltaMs)
+    fun resetSubtitleDelay() = playbackController.resetSubtitleDelay()
+    fun selectAudioTrack(track: PlayerAudioTrack) = playbackController.selectAudioTrack(track)
+    fun selectSubtitleTrack(track: PlayerSubtitleTrack?) = playbackController.selectSubtitleTrack(track)
+    fun stopMiniPlayer() = playbackController.stopAndClear()
+
+    private fun isTaskAudio(task: DownloadTaskEntity): Boolean {
+        return isAudioCategoryOrFormat(task.category) ||
+            isAudioCategoryOrFormat(task.selectedContainer) ||
+            task.streamMode == StreamMode.AUDIO_ONLY.name
+    }
+
+    private fun DownloadTaskEntity.toPlayableMediaItem(isAudio: Boolean): PlayableMediaItem? {
+        val playableSource = mediaStoreUri?.takeIf { it.isNotBlank() }
+            ?: filePath?.takeIf { it.isNotBlank() }
+            ?: return null
+        return PlayableMediaItem(
+            id = taskId,
+            title = title,
+            subtitle = sourceDomain.ifBlank { selectedContainer },
+            mediaUri = playableSource,
+            artworkUri = thumbnailUrl,
+            isVideo = !isAudio
+        )
+    }
+
+    private fun DownloadHistoryEntity.toPlayableMediaItem(
+        isAudio: Boolean,
+        artworkUri: String?,
+        subtitle: String
+    ): PlayableMediaItem? {
+        val playableSource = mediaStoreUri?.takeIf { it.isNotBlank() }
+            ?: filePath.takeIf { it.isNotBlank() }
+            ?: return null
+        return PlayableMediaItem(
+            id = historyId,
+            title = title,
+            subtitle = subtitle,
+            mediaUri = playableSource,
+            artworkUri = artworkUri,
+            isVideo = !isAudio
+        )
+    }
+
     private fun openMediaTarget(rawPath: String?, uriStr: String?) {
         val ctx = getApplication<Application>()
         val mappedSharedFile = rawPath?.let { p ->
@@ -988,5 +1125,9 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun emitMessage(msg: String) {
         viewModelScope.launch { _snackbarEvents.emit(msg) }
+    }
+
+    companion object {
+        private val IMAGE_EXTENSIONS = setOf("JPG", "JPEG", "PNG", "WEBP", "GIF", "BMP", "HEIC")
     }
 }

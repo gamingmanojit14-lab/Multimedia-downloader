@@ -7,6 +7,13 @@ import com.example.data.local.entity.MediaFormatEntity
 import com.example.domain.media.ManifestParser
 import com.example.domain.media.ResolutionSelectorLogic
 import com.example.domain.media.StreamMode
+import com.example.player.AspectRatioMode
+import com.example.player.PlayableMediaItem
+import com.example.player.PlayerUiState
+import com.example.player.RepeatModeOption
+import com.example.player.formatPlaybackTimestamp
+import com.example.player.formatRemainingTimestamp
+import com.example.player.isAudioCategoryOrFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -182,5 +189,49 @@ class MediaXUnitTests {
         assertEquals("com.termux.RUN_COMMAND_PATH", TermuxConstants.RunCommandService.EXTRA_COMMAND_PATH)
         assertEquals("com.termux.RUN_COMMAND_ARGUMENTS", TermuxConstants.RunCommandService.EXTRA_ARGUMENTS)
         assertEquals("com.termux.RUN_COMMAND_PENDING_INTENT", TermuxConstants.RunCommandService.EXTRA_PENDING_INTENT)
+    }
+
+    @Test
+    fun `player timestamps format minutes hours and remaining durations accurately`() {
+        assertEquals("00:00", formatPlaybackTimestamp(0L))
+        assertEquals("01:05", formatPlaybackTimestamp(65_000L))
+        assertEquals("1:02:03", formatPlaybackTimestamp(3_723_000L))
+        assertEquals("-01:30", formatRemainingTimestamp(30_000L, 120_000L))
+        assertEquals("-00:00", formatRemainingTimestamp(5_000L, 0L))
+    }
+
+    @Test
+    fun `aspect ratio and repeat modes cycle cleanly through all options`() {
+        assertEquals(AspectRatioMode.FILL, AspectRatioMode.FIT.next())
+        assertEquals(AspectRatioMode.ZOOM, AspectRatioMode.FILL.next())
+        assertEquals(AspectRatioMode.RATIO_16_9, AspectRatioMode.ZOOM.next())
+        assertEquals(AspectRatioMode.ORIGINAL, AspectRatioMode.RATIO_16_9.next())
+        assertEquals(AspectRatioMode.FIT, AspectRatioMode.ORIGINAL.next())
+
+        assertEquals(RepeatModeOption.ALL, RepeatModeOption.OFF.next())
+        assertEquals(RepeatModeOption.ONE, RepeatModeOption.ALL.next())
+        assertEquals(RepeatModeOption.OFF, RepeatModeOption.ONE.next())
+    }
+
+    @Test
+    fun `audio category detection and PlayerUiState helpers behave accurately`() {
+        assertTrue(isAudioCategoryOrFormat("AUDIO"))
+        assertTrue(isAudioCategoryOrFormat("mp3"))
+        assertTrue(isAudioCategoryOrFormat("M4A"))
+        assertFalse(isAudioCategoryOrFormat("MP4"))
+
+        val track1 = PlayableMediaItem(id = "1", title = "One", subtitle = "Artist", mediaUri = "/a.mp3", isVideo = false)
+        val track2 = PlayableMediaItem(id = "2", title = "Two", subtitle = "Artist", mediaUri = "/b.mp3", isVideo = false)
+        val state = PlayerUiState(
+            queue = listOf(track1, track2),
+            currentIndex = 0,
+            currentItem = track1,
+            positionMs = 30_000L,
+            durationMs = 120_000L
+        )
+        assertTrue(state.hasActiveMedia)
+        assertTrue(state.hasNext)
+        assertTrue(state.hasPrevious)
+        assertEquals(0.25f, state.progressFraction, 0.001f)
     }
 }

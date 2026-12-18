@@ -72,9 +72,11 @@ fun DownloadsScreen(
     onRetryTask: (String) -> Unit,
     onSwitchEngine: (DownloadTaskEntity) -> Unit,
     onOpenFile: (DownloadTaskEntity) -> Unit,
+    onPlayTaskInApp: (DownloadTaskEntity) -> Unit = {},
     onSaveTaskToGallery: (String) -> Unit,
     onSaveHistoryToGallery: (String) -> Unit,
     onOpenHistoryEntry: (DownloadHistoryEntity) -> Unit,
+    onPlayHistoryInApp: (DownloadHistoryEntity) -> Unit = {},
     onDeleteHistoryEntry: (String) -> Unit = {},
     onSaveAllToGallery: () -> Unit,
     onPauseAll: () -> Unit,
@@ -293,6 +295,7 @@ fun DownloadsScreen(
                                     onRetry = {},
                                     onSwitchEngine = {},
                                     onOpenFile = { onOpenFile(task) },
+                                    onPlayInApp = { onPlayTaskInApp(task) },
                                     onSaveToGallery = { onSaveTaskToGallery(task.taskId) }
                                 )
                             }
@@ -346,6 +349,20 @@ fun DownloadsScreen(
                                                     if (entry.totalBytes > 0L) {
                                                         Text(formatByteCount(entry.totalBytes), style = MonoTextStyles.badge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                     }
+                                                }
+                                            }
+                                            val isImageFormat = entry.format.uppercase() in setOf("JPG", "JPEG", "PNG", "WEBP", "GIF", "BMP", "HEIC")
+                                            if (!isImageFormat) {
+                                                IconButton(
+                                                    onClick = { onPlayHistoryInApp(entry) },
+                                                    modifier = Modifier.testTag("play_history_in_app_${entry.historyId}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.PlayArrow,
+                                                        contentDescription = "Play ${entry.title}",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(22.dp)
+                                                    )
                                                 }
                                             }
                                             IconButton(onClick = { onOpenHistoryEntry(entry) }) {

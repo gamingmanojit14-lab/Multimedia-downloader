@@ -553,6 +553,7 @@ fun DownloadTaskCard(
     onRetry: () -> Unit,
     onSwitchEngine: () -> Unit,
     onOpenFile: (() -> Unit)? = null,
+    onPlayInApp: (() -> Unit)? = null,
     onSaveToGallery: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -744,6 +745,21 @@ fun DownloadTaskCard(
                             }
                         }
                         DownloadStatus.COMPLETED -> {
+                            val isImageItem = task.category.equals(MediaCategory.IMAGE.name, ignoreCase = true) ||
+                                task.selectedContainer.uppercase(Locale.US) in setOf("JPG", "JPEG", "PNG", "WEBP", "GIF", "BMP", "HEIC")
+                            if (onPlayInApp != null && !isImageItem) {
+                                IconButton(
+                                    onClick = onPlayInApp,
+                                    modifier = Modifier.testTag("play_task_in_app_${task.taskId}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play ${task.title}",
+                                        modifier = Modifier.size(22.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                             if (onOpenFile != null) {
                                 IconButton(onClick = onOpenFile) {
                                     Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open File", modifier = Modifier.size(20.dp), tint = extColors.healthy)

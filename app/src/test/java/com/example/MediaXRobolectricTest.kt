@@ -22,9 +22,16 @@ import com.example.data.local.entity.DownloadEngineEntity
 import com.example.data.local.entity.DownloadHistoryEntity
 import com.example.data.local.entity.DownloadStatus
 import com.example.data.local.entity.DownloadTaskEntity
+import com.example.player.AspectRatioMode
+import com.example.player.PlayableMediaItem
+import com.example.player.PlayerUiState
+import com.example.player.RepeatModeOption
 import com.example.ui.components.DownloadTaskCard
 import com.example.ui.components.EngineStatusCard
 import com.example.ui.components.UrlInputCard
+import com.example.ui.player.FullScreenAudioPlayerScreen
+import com.example.ui.player.MiniAudioPlayerBar
+import com.example.ui.player.VideoPlayerScreen
 import com.example.ui.screens.TermuxSetupWizardScreen
 import com.example.ui.theme.MediaXTheme
 import kotlinx.coroutines.flow.first
@@ -562,5 +569,126 @@ class MediaXRobolectricTest {
         assertTrue(prefs.areAllEnginesInstalled.first())
         assertTrue(prefs.isTermuxWizardCompleted.first())
         assertTrue(prefs.isTermuxAuthorized.first())
+    }
+
+    @Test
+    fun `video player screen renders controls, lock toggle, and aspect ratio button`() {
+        val sampleVideo = PlayableMediaItem(
+            id = "vid-player-1",
+            title = "4K Nature Documentary",
+            subtitle = "example.com",
+            mediaUri = "/tmp/sample.mp4",
+            isVideo = true,
+            durationMs = 125_000L
+        )
+        var toggledPlayPause = false
+        var cycledAspect = false
+
+        composeRule.setContent {
+            MediaXTheme {
+                VideoPlayerScreen(
+                    player = null,
+                    state = PlayerUiState(
+                        queue = listOf(sampleVideo),
+                        currentIndex = 0,
+                        currentItem = sampleVideo,
+                        isPlaying = false,
+                        positionMs = 25_000L,
+                        durationMs = 125_000L,
+                        aspectRatioMode = AspectRatioMode.FIT
+                    ),
+                    onBack = {},
+                    onTogglePlayPause = { toggledPlayPause = true },
+                    onSeekTo = {},
+                    onSeekBy = {},
+                    onSkipNext = {},
+                    onSkipPrevious = {},
+                    onCycleAspectRatio = { cycledAspect = true },
+                    onSelectSpeed = {},
+                    onSetSleepTimer = {},
+                    onAdjustAudioDelay = {},
+                    onResetAudioDelay = {},
+                    onAdjustSubtitleDelay = {},
+                    onResetSubtitleDelay = {},
+                    onSelectAudioTrack = {},
+                    onSelectSubtitleTrack = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("video_player_title").assertIsDisplayed()
+        composeRule.onNodeWithTag("video_play_pause_button").performClick()
+        assertTrue(toggledPlayPause)
+        composeRule.onNodeWithTag("video_aspect_ratio_button").performClick()
+        assertTrue(cycledAspect)
+
+        // Screen Lock hides overlays and leaves floating unlock pill
+        composeRule.onNodeWithTag("video_lock_button").performClick()
+        composeRule.onNodeWithTag("video_unlock_pill").assertIsDisplayed()
+        composeRule.onNodeWithTag("video_unlock_pill").performClick()
+        composeRule.onNodeWithTag("video_lock_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun `mini audio bar and full-screen audio player render and trigger callbacks`() {
+        val sampleTrack = PlayableMediaItem(
+            id = "aud-player-1",
+            title = "Midnight Lo-Fi Mix",
+            subtitle = "MediaX Audio",
+            mediaUri = "/tmp/mix.mp3",
+            isVideo = false,
+            durationMs = 210_000L
+        )
+        var expanded = false
+        var playToggled = false
+        var repeatCycled = false
+
+        composeRule.setContent {
+            MediaXTheme {
+                androidx.compose.foundation.layout.Column {
+                    MiniAudioPlayerBar(
+                        state = PlayerUiState(
+                            queue = listOf(sampleTrack),
+                            currentItem = sampleTrack,
+                            isPlaying = true,
+                            positionMs = 45_000L,
+                            durationMs = 210_000L
+                        ),
+                        onExpand = { expanded = true },
+                        onTogglePlayPause = { playToggled = true },
+                        onSkipNext = {},
+                        onSkipPrevious = {},
+                        onDismiss = {}
+                    )
+                    FullScreenAudioPlayerScreen(
+                        state = PlayerUiState(
+                            queue = listOf(sampleTrack),
+                            currentItem = sampleTrack,
+                            isPlaying = true,
+                            positionMs = 45_000L,
+                            durationMs = 210_000L,
+                            repeatMode = RepeatModeOption.OFF
+                        ),
+                        onCollapse = {},
+                        onTogglePlayPause = {},
+                        onSeekTo = {},
+                        onSkipNext = {},
+                        onSkipPrevious = {},
+                        onToggleShuffle = {},
+                        onCycleRepeat = { repeatCycled = true },
+                        onSelectQueueIndex = {},
+                        onSelectSpeed = {},
+                        onSetSleepTimer = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("mini_audio_player_bar").performClick()
+        assertTrue(expanded)
+        composeRule.onNodeWithTag("mini_audio_play_pause_button").performClick()
+        assertTrue(playToggled)
+        composeRule.onNodeWithTag("audio_repeat_button").performClick()
+        assertTrue(repeatCycled)
     }
 }
