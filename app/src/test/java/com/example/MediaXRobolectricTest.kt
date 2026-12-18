@@ -27,6 +27,7 @@ import com.example.ui.components.EngineStatusCard
 import com.example.ui.components.UrlInputCard
 import com.example.ui.screens.TermuxSetupWizardScreen
 import com.example.ui.theme.MediaXTheme
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -365,5 +366,201 @@ class MediaXRobolectricTest {
         dao.updateHistoryMediaStoreUriByTaskId("t-gallery-1", "content://media/external/images/media/42")
         assertEquals("content://media/external/images/media/42", dao.getTaskById("t-gallery-1")?.mediaStoreUri)
         assertEquals("content://media/external/images/media/42", dao.getHistoryById("h-gallery-1")?.mediaStoreUri)
+    }
+
+    @Test
+    fun `library tab delete button removes item after confirmation`() = runTest {
+        val dao = db.downloadDao()
+        val entry = DownloadHistoryEntity(
+            historyId = "h-del-1",
+            taskId = "t-del-1",
+            title = "Sample Documentary Clip",
+            originalUrl = "https://example.com/watch",
+            filePath = "/data/user/0/com.example/files/MediaX/downloads/doc.mp4",
+            mediaStoreUri = null,
+            resolution = "1080p FHD",
+            format = "MP4",
+            totalBytes = 4096L,
+            engineId = "mediax-http"
+        )
+        dao.insertHistory(entry)
+
+        var deletedId: String? = null
+        composeRule.setContent {
+            MediaXTheme {
+                com.example.ui.screens.DownloadsScreen(
+                    allTasks = emptyList(),
+                    history = listOf(entry),
+                    totalSpeedBytesPerSec = 0L,
+                    speedHistory = emptyList(),
+                    onPauseTask = {},
+                    onResumeTask = {},
+                    onCancelTask = {},
+                    onRetryTask = {},
+                    onSwitchEngine = {},
+                    onOpenFile = {},
+                    onSaveTaskToGallery = {},
+                    onSaveHistoryToGallery = {},
+                    onOpenHistoryEntry = {},
+                    onDeleteHistoryEntry = { deletedId = it },
+                    onSaveAllToGallery = {},
+                    onPauseAll = {},
+                    onResumeAll = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Library").performClick()
+        composeRule.onNodeWithTag("library_item_h-del-1").assertIsDisplayed()
+        composeRule.onNodeWithTag("delete_history_h-del-1").performClick()
+        composeRule.onNodeWithTag("confirm_delete_history_button").performClick()
+
+        assertEquals("h-del-1", deletedId)
+        dao.deleteHistory("h-del-1")
+        assertEquals(null, dao.getHistoryById("h-del-1"))
+    }
+
+    @Test
+    fun `media discovery card renders distinct VIDEO AUDIO and IMAGE badges`() {
+        val videoItem = com.example.data.local.entity.MediaItemEntity(
+            itemId = "vid-1",
+            scanId = "s-1",
+            pageUrl = "https://example.com",
+            mediaUrl = "https://example.com/movie.mp4",
+            normalizedUrl = "https://example.com/movie.mp4",
+            title = "Trailer Video",
+            sourceWebsite = "example.com",
+            primaryFormat = "MP4",
+            mediaType = "VIDEO",
+            availableResolutionsCsv = "1080p FHD,720p HD",
+            sourceType = "yt-dlp",
+            extractionStatus = "Ready"
+        )
+        val audioItem = videoItem.copy(
+            itemId = "aud-1",
+            mediaUrl = "https://example.com/song.mp3",
+            normalizedUrl = "https://example.com/song.mp3",
+            title = "Podcast Audio",
+            primaryFormat = "MP3",
+            mediaType = "AUDIO",
+            availableResolutionsCsv = "Audio Only",
+            sourceType = "Audio"
+        )
+        val imageItem = videoItem.copy(
+            itemId = "img-1",
+            mediaUrl = "https://example.com/poster.jpg",
+            normalizedUrl = "https://example.com/poster.jpg",
+            title = "Cover Poster",
+            primaryFormat = "JPG",
+            mediaType = "IMAGE",
+            availableResolutionsCsv = "Original",
+            sourceType = "IMAGE"
+        )
+
+        composeRule.setContent {
+            MediaXTheme {
+                androidx.compose.foundation.layout.Column {
+                    com.example.ui.components.MediaDiscoveryCard(
+                        item = videoItem,
+                        selectedResolution = "1080p FHD",
+                        selectedContainer = "MP4",
+                        estimatedSizeLabel = null,
+                        isSelectedForBatch = false,
+                        showBatchCheckbox = false,
+                        onToggleBatch = {},
+                        onOpenResolutionSheet = {},
+                        onQuickDownloadItem = {}
+                    )
+                    com.example.ui.components.MediaDiscoveryCard(
+                        item = audioItem,
+                        selectedResolution = "Audio Only",
+                        selectedContainer = "MP3",
+                        estimatedSizeLabel = null,
+                        isSelectedForBatch = false,
+                        showBatchCheckbox = false,
+                        onToggleBatch = {},
+                        onOpenResolutionSheet = {},
+                        onQuickDownloadItem = {}
+                    )
+                    com.example.ui.components.MediaDiscoveryCard(
+                        item = imageItem,
+                        selectedResolution = "Original",
+                        selectedContainer = "JPG",
+                        estimatedSizeLabel = null,
+                        isSelectedForBatch = false,
+                        showBatchCheckbox = false,
+                        onToggleBatch = {},
+                        onOpenResolutionSheet = {},
+                        onQuickDownloadItem = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("VIDEO").assertIsDisplayed()
+        composeRule.onNodeWithText("AUDIO").assertIsDisplayed()
+        composeRule.onNodeWithText("IMAGE").assertIsDisplayed()
+    }
+
+    @Test
+    fun `native http engine rejects html webpages and image masquerading as video`() = runTest {
+        val manager = EmbeddedRuntimeManager(context)
+        manager.initializeRuntime().last()
+
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val (ct, bodyStr) = when {
+                    path.contains("webpage") -> "text/html; charset=utf-8" to "<html><body><video src='a.mp4'></video></body></html>"
+                    path.contains("thumb") -> "image/jpeg" to "FAKEJPEGDATA"
+                    else -> "video/mp4" to "FAKEVIDEODATA"
+                }
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", ct)
+                    .header("Content-Length", bodyStr.length.toString())
+                    .body(okhttp3.ResponseBody.create(null, bodyStr))
+                    .build()
+            }
+            .build()
+
+        val engine = com.example.domain.engine.NativeHttpDownloadEngine(client, manager)
+
+        val htmlInspect = engine.inspect("https://93.184.216.34/webpage")
+        assertTrue("HTML webpage inspect must fail so scanner triggers", htmlInspect.isFailure)
+
+        val imageDownloadAsVideo = engine.download(
+            com.example.domain.engine.DownloadRequest(
+                taskId = "t-img-mismatch",
+                originalUrl = "https://93.184.216.34/watch",
+                mediaUrl = "https://93.184.216.34/thumb.jpg",
+                outputFileName = "video_clip",
+                container = "MP4",
+                resolutionLabel = "720p HD",
+                connections = 1,
+                destinationDirPath = manager.downloadsDir.absolutePath,
+                category = "VIDEO"
+            )
+        ) {}
+        assertTrue(
+            "Image response when downloading VIDEO must fail cleanly",
+            imageDownloadAsVideo is com.example.domain.engine.EngineDownloadOutcome.Failure
+        )
+    }
+
+    @Test
+    fun `preferences persist allEnginesInstalled and wizardCompleted so wizard does not re-show`() = runTest {
+        val prefs = com.example.data.local.MediaXPreferences(context)
+        prefs.setAllEnginesInstalled(true)
+        prefs.setTermuxWizardCompleted(true)
+        prefs.setTermuxAuthorized(true)
+
+        assertTrue(prefs.areAllEnginesInstalled.first())
+        assertTrue(prefs.isTermuxWizardCompleted.first())
+        assertTrue(prefs.isTermuxAuthorized.first())
     }
 }

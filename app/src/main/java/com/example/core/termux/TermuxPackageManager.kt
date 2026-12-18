@@ -314,10 +314,14 @@ class TermuxPackageManager(
             FILE_FILE="§TASKS_DIR/§{TASK_ID}.file"
             echo "RUNNING" > "§STATUS_FILE"
             (
-              yt-dlp --newline --no-exec -f "§FORMAT_ARG" -o "§OUT_TEMPLATE" "§URL" >"§LOG_FILE" 2>&1
+              EXTRA_ARGS=""
+              if command -v ffmpeg >/dev/null 2>&1; then
+                EXTRA_ARGS="--merge-output-format mp4"
+              fi
+              yt-dlp --newline --no-exec --no-playlist §EXTRA_ARGS -f "§FORMAT_ARG" -o "§OUT_TEMPLATE" "§URL" >"§LOG_FILE" 2>&1
               RC=§?
               if [ "§RC" -eq 0 ]; then
-                FOUND="§(find "§VAULT_DIR" -maxdepth 1 -type f -name "§{TASK_ID}_*" | head -n 1)"
+                FOUND="§(find "§VAULT_DIR" -maxdepth 1 -type f -name "§{TASK_ID}_*" ! -name "*.part" ! -name "*.ytdl" | head -n 1)"
                 [ -n "§FOUND" ] && echo "§FOUND" > "§FILE_FILE"
                 echo "COMPLETED" > "§STATUS_FILE"
               else
@@ -431,6 +435,19 @@ class TermuxPackageManager(
               echo "MISSING|§SRC_PATH"
               exit 1
             fi
+            ;;
+          delete-file)
+            TARGET_PATH="§1"
+            case "§TARGET_PATH" in
+              "§VAULT_DIR"/*)
+                rm -rf "§TARGET_PATH" 2>/dev/null || true
+                echo "DELETED"
+                ;;
+              *)
+                echo "REJECTED"
+                exit 1
+                ;;
+            esac
             ;;
           pause)
             TASK_ID="§1"

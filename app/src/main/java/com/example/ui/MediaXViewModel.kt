@@ -24,6 +24,7 @@ import com.example.data.local.entity.DownloadEngineEntity
 import com.example.data.local.entity.DownloadHistoryEntity
 import com.example.data.local.entity.DownloadStatus
 import com.example.data.local.entity.DownloadTaskEntity
+import com.example.data.local.entity.MediaCategory
 import com.example.data.local.entity.MediaFormatEntity
 import com.example.data.local.entity.MediaItemEntity
 import com.example.data.local.entity.RuntimeConfigurationEntity
@@ -39,6 +40,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -72,6 +74,9 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     private val terminalExecutor = container.terminalExecutor
 
     val isRuntimeInitialized: StateFlow<Boolean> = prefs.isRuntimeInitialized
+        .combine(runtime.bootstrapState) { savedInit, bootState ->
+            savedInit || bootState.isInitialized || runtime.isRuntimePresent()
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), runtime.isRuntimePresent())
 
     val isAdvancedMode: StateFlow<Boolean> = prefs.isAdvancedMode
@@ -83,8 +88,20 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     val isTermuxAuthorized: StateFlow<Boolean> = prefs.isTermuxAuthorized
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    val isTermuxWizardCompleted: StateFlow<Boolean> = prefs.isTermuxWizardCompleted
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    val isTermuxWizardCompleted: StateFlow<Boolean?> = prefs.isTermuxWizardCompleted
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val shouldShowStartupWizard: StateFlow<Boolean?> = combine(
+        prefs.isTermuxWizardCompleted,
+        prefs.areAllEnginesInstalled,
+        db.engineDao().observeEngines()
+    ) { wizardDone, allInstalled, dbEngines ->
+        val termuxEngines = dbEngines.filter { !it.isBuiltInNative }
+        val allCoreTermuxInstalled = termuxEngines.isNotEmpty() &&
+            termuxEngines.filter { it.engineId != "lux" }.all { it.isInstalled }
+        val anyTermuxInstalled = termuxEngines.any { it.isInstalled }
+        !(wizardDone || allInstalled || allCoreTermuxInstalled || anyTermuxInstalled)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val bootstrapState: StateFlow<RuntimeBootstrapState> = runtime.bootstrapState
     val healthState: StateFlow<RuntimeHealthSnapshot?> = runtime.healthState
@@ -141,19 +158,52 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     private val _snackbarEvents = MutableSharedFlow<String>()
     val snackbarEvents = _snackbarEvents.asSharedFlow()
 
+    private val _navigateToScannerEvents = MutableSharedFlow<Unit>()
+    val navigateToScannerEvents = _navigateToScannerEvents.asSharedFlow()
+
+    private val _activeResolutionBundle = MutableStateFlow<DiscoveredMediaBundle?>(null)
+    val activeResolutionBundle: StateFlow<DiscoveredMediaBundle?> = _activeResolutionBundle.asStateFlow()
+
     private val _engineLogsDialog = MutableStateFlow<Pair<String, List<String>>?>(null)
     val engineLogsDialog: StateFlow<Pair<String, List<String>>?> = _engineLogsDialog.asStateFlow()
 
     init {
-        termuxConnection.refreshLocalStatus()
-        if (!runtime.isRuntimePresent()) {
-            startBootstrap()
-        } else {
-            viewModelScope.launch {
+        viewModelScope.launch {
+            val authorized = runCatching { prefs.isTermuxAuthorized.first() }.getOrDefault(false)
+            val wizardDone = runCatching { prefs.isTermuxWizardCompleted.first() }.getOrDefault(false)
+            val allInstalled = runCatching { prefs.areAllEnginesInstalled.first() }.getOrDefault(false)
+            val shouldAuth = authorized || wizardDone || allInstalled
+            termuxConnection.setUserAuthorized(shouldAuth)
+            val localSnap = termuxConnection.refreshLocalStatus()
+
+            if (!runtime.isRuntimePresent()) {
+                startBootstrap()
+            } else {
                 runtime.runHealthCheck()
-                engineCoordinator.syncEnginesToDatabase()
                 prefs.setRuntimeInitialized(true)
+                engineCoordinator.syncEnginesToDatabase()
             }
+
+            if (shouldAuth && localSnap.isTermuxInstalled && localSnap.hasRunCommandPermission) {
+                val healthSnap = termuxConnection.checkRuntimeHealth()
+                engineCoordinator.syncEnginesToDatabase()
+                persistCompletionIfToolsReady(healthSnap)
+            }
+        }
+    }
+
+    private suspend fun persistCompletionIfToolsReady(snap: TermuxEnvironmentSnapshot) {
+        if (snap.connectionState == com.example.core.termux.TermuxConnectionState.CONNECTED_READY &&
+            snap.tools.values.any { it.isHealthy }
+        ) {
+            prefs.setTermuxAuthorized(true)
+            prefs.setTermuxWizardCompleted(true)
+        }
+        val expectedIds = engineCoordinator.termuxAdapters.map { it.engineId }.filter { it != "lux" }
+        val allReady = expectedIds.isNotEmpty() && expectedIds.all { snap.tools[it]?.isHealthy == true }
+        if (allReady) {
+            prefs.setAllEnginesInstalled(true)
+            prefs.setTermuxWizardCompleted(true)
         }
     }
 
@@ -208,6 +258,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             termuxConnection.setUserAuthorized(true)
             val snap = termuxConnection.reconnect()
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(snap)
             emitMessage(
                 when (snap.connectionState) {
                     com.example.core.termux.TermuxConnectionState.CONNECTED_READY ->
@@ -243,6 +294,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             }
             val snap = termuxConnection.checkRuntimeHealth()
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(snap)
             emitMessage(
                 if (snap.connectionState == com.example.core.termux.TermuxConnectionState.CONNECTED_READY) {
                     val readyCount = snap.tools.values.count { it.isHealthy }
@@ -260,6 +312,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             termuxConnection.setUserAuthorized(true)
             val res = termuxPackages.installAllPackages()
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(termuxConnection.snapshot.value)
             emitMessage(
                 if (res.isSuccess) "Termux package installation finished."
                 else res.errorMessage ?: "Package installation encountered errors. Check logs."
@@ -277,6 +330,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             termuxConnection.setUserAuthorized(true)
             val res = termuxPackages.installPackages(packageIds)
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(termuxConnection.snapshot.value)
             emitMessage(
                 if (res.isSuccess) "Installed selected package(s) in Termux."
                 else res.errorMessage ?: "Selected installation reported errors."
@@ -290,6 +344,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             termuxConnection.setUserAuthorized(true)
             val res = termuxPackages.updateAllPackages()
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(termuxConnection.snapshot.value)
             emitMessage(
                 if (res.isSuccess) "Termux packages updated."
                 else res.errorMessage ?: "Update failed. Verify Termux connection."
@@ -303,6 +358,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             termuxConnection.setUserAuthorized(true)
             val res = termuxPackages.repairEnvironment()
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(termuxConnection.snapshot.value)
             emitMessage(
                 if (res.isSuccess) "Termux dpkg/pkg repair completed."
                 else res.errorMessage ?: "Repair encountered errors."
@@ -316,6 +372,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             termuxConnection.setUserAuthorized(true)
             val snap = termuxConnection.checkRuntimeHealth()
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(snap)
             val msg = if (snap.connectionState == com.example.core.termux.TermuxConnectionState.CONNECTED_READY) {
                 "Backend test passed (${snap.termuxArch ?: snap.deviceArch})."
             } else {
@@ -346,6 +403,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     fun completeTermuxWizard() {
         viewModelScope.launch {
             prefs.setTermuxWizardCompleted(true)
+            persistCompletionIfToolsReady(termuxConnection.snapshot.value)
         }
     }
 
@@ -474,7 +532,15 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                         emitMessage(res.drmReason ?: "Stream is DRM-protected and cannot be downloaded.")
                         return@fold
                     }
-                    val chosenFmt = res.formats.firstOrNull()
+                    val chosenFmt = res.formats.firstOrNull { !it.isAudioOnly } ?: res.formats.firstOrNull()
+                    val container = (chosenFmt?.container ?: res.primaryContainer).uppercase()
+                    val inferredCategory = when {
+                        res.isLiveStream -> MediaCategory.LIVE_STREAM.name
+                        container in setOf("JPG", "JPEG", "PNG", "WEBP", "GIF", "BMP", "HEIC") -> MediaCategory.IMAGE.name
+                        chosenFmt?.isAudioOnly == true || container in setOf("MP3", "M4A", "AAC", "OPUS", "FLAC", "WAV", "OGG") ->
+                            MediaCategory.AUDIO.name
+                        else -> MediaCategory.VIDEO.name
+                    }
                     val task = DownloadTaskEntity(
                         taskId = UUID.randomUUID().toString(),
                         originalUrl = valid.normalizedUrl,
@@ -484,19 +550,55 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                         title = res.title,
                         thumbnailUrl = res.thumbnailUrl,
                         sourceDomain = res.sourceDomain,
+                        category = inferredCategory,
                         selectedResolution = chosenFmt?.resolutionLabel ?: "Best",
-                        selectedFormat = chosenFmt?.container ?: res.primaryContainer,
-                        selectedContainer = chosenFmt?.container ?: res.primaryContainer,
+                        selectedFormat = container,
+                        selectedContainer = container,
+                        streamMode = if (inferredCategory == MediaCategory.AUDIO.name) StreamMode.AUDIO_ONLY.name else StreamMode.VIDEO_AUDIO.name,
                         engineId = engine.engineId,
                         totalBytes = chosenFmt?.estimatedSizeBytes ?: 0L
                     )
                     enqueueAndNotify(task)
                 },
                 onFailure = {
-                    emitMessage("Direct inspection found webpage — scanning for embedded media…")
+                    emitMessage("Webpage detected — scanning for downloadable videos, audio & images…")
+                    _navigateToScannerEvents.emit(Unit)
                     scanWebpage(valid.normalizedUrl)
                 }
             )
+        }
+    }
+
+    fun openResolutionBundle(bundle: DiscoveredMediaBundle) {
+        _activeResolutionBundle.value = bundle
+    }
+
+    fun dismissResolutionSheet() {
+        _activeResolutionBundle.value = null
+    }
+
+    fun openResolutionForMediaItem(item: MediaItemEntity) {
+        viewModelScope.launch {
+            val savedFormats = db.scanDao().getFormatsForMediaItem(item.itemId)
+            val formats = if (savedFormats.isNotEmpty()) {
+                savedFormats
+            } else {
+                listOf(
+                    MediaFormatEntity(
+                        formatId = "recent_${item.itemId}",
+                        mediaItemId = item.itemId,
+                        streamUrl = item.mediaUrl,
+                        resolutionLabel = item.availableResolutionsCsv.split(",").firstOrNull()?.ifBlank { "Best" } ?: "Best",
+                        container = item.primaryFormat,
+                        videoCodec = item.videoCodec,
+                        audioCodec = item.audioCodec,
+                        fps = item.fps,
+                        estimatedSizeBytes = item.estimatedSizeBytes,
+                        isAudioOnly = item.mediaType == MediaCategory.AUDIO.name
+                    )
+                )
+            }
+            _activeResolutionBundle.value = DiscoveredMediaBundle(item, formats)
         }
     }
 
@@ -505,12 +607,23 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             val item = config.mediaItem
             val fmt = config.selectedFormat
             val streamUrl = fmt?.streamUrl ?: item.mediaUrl
-            val chosenEngine = engineCoordinator.selectEngineForUrl(streamUrl, config.engineId)
+            val shouldPreferYtDlp = item.sourceType.equals("yt-dlp", ignoreCase = true) ||
+                (config.streamMode == StreamMode.VIDEO_AUDIO && fmt?.isVideoOnly == true)
+            val chosenEngine = engineCoordinator.selectEngineForUrl(
+                url = streamUrl,
+                preferredEngineId = config.engineId,
+                preferYtDlp = shouldPreferYtDlp
+            )
 
             _scannerState.value = _scannerState.value.copy(
                 perItemResolution = _scannerState.value.perItemResolution + (item.itemId to config.resolutionLabel),
                 perItemContainer = _scannerState.value.perItemContainer + (item.itemId to config.container)
             )
+
+            val taskCategory = when {
+                config.streamMode == StreamMode.AUDIO_ONLY -> MediaCategory.AUDIO.name
+                else -> item.mediaType
+            }
 
             val task = DownloadTaskEntity(
                 taskId = UUID.randomUUID().toString(),
@@ -521,7 +634,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                 title = item.title,
                 thumbnailUrl = item.thumbnailUrl,
                 sourceDomain = item.sourceWebsite,
-                category = item.mediaType,
+                category = taskCategory,
                 selectedResolution = config.resolutionLabel,
                 selectedFormat = config.container,
                 selectedContainer = config.container,
@@ -545,9 +658,17 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             for (bundle in selectedBundles) {
                 val resLabel = state.perItemResolution[bundle.item.itemId] ?: "Best"
                 val contLabel = state.perItemContainer[bundle.item.itemId] ?: bundle.item.primaryFormat
-                val matchingFmt = bundle.formats.firstOrNull { it.resolutionLabel == resLabel } ?: bundle.formats.firstOrNull()
+                val matchingFmt = bundle.formats.firstOrNull { it.resolutionLabel == resLabel }
+                    ?: bundle.formats.firstOrNull { !it.isAudioOnly }
+                    ?: bundle.formats.firstOrNull()
                 val streamUrl = matchingFmt?.streamUrl ?: bundle.item.mediaUrl
-                val engine = engineCoordinator.selectEngineForUrl(streamUrl, appSettings.value.preferredEngineId)
+                val preferYtDlp = bundle.item.sourceType.equals("yt-dlp", ignoreCase = true) ||
+                    (matchingFmt?.isVideoOnly == true)
+                val engine = engineCoordinator.selectEngineForUrl(
+                    url = streamUrl,
+                    preferredEngineId = appSettings.value.preferredEngineId,
+                    preferYtDlp = preferYtDlp
+                )
 
                 val task = DownloadTaskEntity(
                     taskId = UUID.randomUUID().toString(),
@@ -706,6 +827,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             val health = runtime.runHealthCheck()
             val termuxSnap = termuxConnection.checkRuntimeHealth()
             engineCoordinator.syncEnginesToDatabase()
+            persistCompletionIfToolsReady(termuxSnap)
             val termuxReady = termuxSnap.tools.values.count { it.isHealthy }
             emitMessage(
                 if (health.isHealthy) {
@@ -794,6 +916,15 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             emitMessage(
                 if (count > 0) "Saved $count item(s) to Gallery!"
                 else "No pending in-app media items to export."
+            )
+        }
+    }
+
+    fun deleteHistoryEntry(historyId: String) {
+        viewModelScope.launch {
+            queueManager.deleteHistoryEntry(historyId).fold(
+                onSuccess = { emitMessage("Deleted from Library.") },
+                onFailure = { err -> emitMessage(err.message ?: "Failed to delete item.") }
             )
         }
     }

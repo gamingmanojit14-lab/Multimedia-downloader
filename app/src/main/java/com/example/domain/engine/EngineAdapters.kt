@@ -54,8 +54,10 @@ class NativeHttpDownloadEngine(
             val headReq = Request.Builder().url(validUrl).head().build()
             var contentType = ""
             var contentLength = -1L
+            var headCode = 200
 
             okHttpClient.newCall(headReq).execute().use { resp ->
+                headCode = resp.code
                 if (resp.code == 401 || resp.code == 403) {
                     throw SecurityException("Authentication or permission required (HTTP ${resp.code}).")
                 }
@@ -63,24 +65,48 @@ class NativeHttpDownloadEngine(
                 contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
             }
 
+            if (headCode == 405 || contentType.isBlank()) {
+                val rangeReq = Request.Builder().url(validUrl).header("Range", "bytes=0-0").get().build()
+                runCatching {
+                    okHttpClient.newCall(rangeReq).execute().use { resp ->
+                        if (resp.isSuccessful || resp.code == 206) {
+                            contentType = resp.header("Content-Type").orEmpty().lowercase()
+                            val rangeLen = resp.header("Content-Range")?.substringAfterLast("/")?.toLongOrNull()
+                            if (contentLength <= 0L) {
+                                contentLength = rangeLen ?: resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
+                throw IllegalArgumentException("URL points to an HTML webpage; scan webpage to discover embedded media.")
+            }
+
             val lowerPath = validUrl.substringBefore("?").lowercase()
             val container = when {
-                lowerPath.endsWith(".mp4") || contentType.contains("mp4") -> "MP4"
-                lowerPath.endsWith(".webm") || contentType.contains("webm") -> "WEBM"
-                lowerPath.endsWith(".mkv") -> "MKV"
-                lowerPath.endsWith(".mov") -> "MOV"
-                lowerPath.endsWith(".mp3") || contentType.contains("mpeg") -> "MP3"
-                lowerPath.endsWith(".m4a") -> "M4A"
-                lowerPath.endsWith(".flac") -> "FLAC"
-                lowerPath.endsWith(".wav") -> "WAV"
-                lowerPath.endsWith(".ogg") || lowerPath.endsWith(".opus") -> "OGG"
-                lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") -> "JPG"
-                lowerPath.endsWith(".png") -> "PNG"
-                lowerPath.endsWith(".webp") -> "WEBP"
+                lowerPath.endsWith(".mp4") || contentType.contains("video/mp4") -> "MP4"
+                lowerPath.endsWith(".webm") || contentType.contains("video/webm") -> "WEBM"
+                lowerPath.endsWith(".mkv") || contentType.contains("matroska") -> "MKV"
+                lowerPath.endsWith(".mov") || contentType.contains("quicktime") -> "MOV"
+                lowerPath.endsWith(".m4v") -> "M4V"
+                lowerPath.endsWith(".mp3") || contentType.contains("audio/mpeg") -> "MP3"
+                lowerPath.endsWith(".m4a") || contentType.contains("audio/mp4") -> "M4A"
+                lowerPath.endsWith(".flac") || contentType.contains("flac") -> "FLAC"
+                lowerPath.endsWith(".wav") || contentType.contains("wav") -> "WAV"
+                lowerPath.endsWith(".ogg") || lowerPath.endsWith(".opus") || contentType.contains("audio/ogg") -> "OGG"
+                lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") || contentType.contains("image/jpeg") -> "JPG"
+                lowerPath.endsWith(".png") || contentType.contains("image/png") -> "PNG"
+                lowerPath.endsWith(".webp") || contentType.contains("image/webp") -> "WEBP"
+                lowerPath.endsWith(".gif") || contentType.contains("image/gif") -> "GIF"
+                contentType.startsWith("image/") -> "JPG"
+                contentType.startsWith("audio/") -> "MP3"
                 else -> "MP4"
             }
 
             val isAudioOnly = container in setOf("MP3", "M4A", "FLAC", "WAV", "OGG")
+            val isImage = container in setOf("JPG", "PNG", "WEBP", "GIF")
             val fileName = validUrl.substringBefore("?").substringAfterLast("/").ifBlank { "media_$host" }
 
             EngineInspectionResult(
@@ -90,12 +116,16 @@ class NativeHttpDownloadEngine(
                 formats = listOf(
                     ParsedFormatVariant(
                         streamUrl = validUrl,
-                        resolutionLabel = if (isAudioOnly) "Audio Only" else "Best",
+                        resolutionLabel = when {
+                            isImage -> "Original"
+                            isAudioOnly -> "Audio Only"
+                            else -> "Best"
+                        },
                         width = null,
                         height = null,
                         container = container,
-                        videoCodec = if (isAudioOnly) null else "Source",
-                        audioCodec = if (isAudioOnly) container else "Source",
+                        videoCodec = if (isAudioOnly || isImage) null else "Source",
+                        audioCodec = if (isImage) null else if (isAudioOnly) container else "Source",
                         fps = null,
                         bitrateBps = null,
                         audioBitrateKbps = null,
@@ -133,45 +163,138 @@ class NativeHttpDownloadEngine(
         val ext = request.container.lowercase().ifBlank { "mp4" }
         val finalName = if (safeName.endsWith(".$ext", ignoreCase = true)) safeName else "$safeName.$ext"
         val finalFile = File(destDir, finalName)
-        val partFile = File(runtimeManager.tempDir, "${request.taskId}.part")
+        val hasCompanionAudio = !request.companionAudioUrl.isNullOrBlank()
+        val targetWorkFile = if (hasCompanionAudio) {
+            File(runtimeManager.tempDir, "${request.taskId}_video_only.$ext")
+        } else {
+            finalFile
+        }
 
+        val outcome = downloadSingleFile(
+            taskId = request.taskId,
+            normalizedUrl = (validation as UrlValidationResult.Valid).normalizedUrl,
+            refererUrl = request.refererUrl,
+            expectedCategory = request.category,
+            finalFile = targetWorkFile,
+            destDir = destDir,
+            onProgress = onProgress
+        )
+        if (outcome !is EngineDownloadOutcome.Success || !hasCompanionAudio) {
+            return@withContext outcome
+        }
+
+        val audioValidation = UrlSecurityValidator.validateNetworkTarget(request.companionAudioUrl!!)
+        if (audioValidation !is UrlValidationResult.Valid) {
+            targetWorkFile.delete()
+            return@withContext EngineDownloadOutcome.Failure(
+                errorCode = "INVALID_AUDIO_URL",
+                message = "Companion audio stream URL is invalid.",
+                suggestion = "Retry in Video-Only mode or rescan the webpage."
+            )
+        }
+
+        val audioTemp = File(runtimeManager.tempDir, "${request.taskId}_audio_only.m4a")
+        val audioOutcome = downloadSingleFile(
+            taskId = request.taskId,
+            normalizedUrl = audioValidation.normalizedUrl,
+            refererUrl = request.refererUrl,
+            expectedCategory = "AUDIO",
+            finalFile = audioTemp,
+            destDir = destDir,
+            onProgress = onProgress
+        )
+        if (audioOutcome !is EngineDownloadOutcome.Success) {
+            targetWorkFile.delete()
+            audioTemp.delete()
+            return@withContext audioOutcome
+        }
+
+        onProgress(
+            EngineProgress(
+                taskId = request.taskId,
+                downloadedBytes = targetWorkFile.length() + audioTemp.length(),
+                totalBytes = targetWorkFile.length() + audioTemp.length(),
+                speedBytesPerSec = 0L,
+                etaSeconds = 0L,
+                phaseLabel = "Merging audio & video..."
+            )
+        )
+        val mergeResult = MediaMuxerProcessor.mergeVideoAndAudio(targetWorkFile, audioTemp, finalFile)
+        targetWorkFile.delete()
+        audioTemp.delete()
+        mergeResult.fold(
+            onSuccess = { EngineDownloadOutcome.Success(it.absolutePath, it.length()) },
+            onFailure = { err ->
+                EngineDownloadOutcome.Failure(
+                    errorCode = "MUX_ERROR",
+                    message = "Audio/video merge failed: ${err.message}",
+                    suggestion = "Switch to Termux yt-dlp or try Video-Only mode."
+                )
+            }
+        )
+    }
+
+    private suspend fun downloadSingleFile(
+        taskId: String,
+        normalizedUrl: String,
+        refererUrl: String?,
+        expectedCategory: String,
+        finalFile: File,
+        destDir: File,
+        onProgress: suspend (EngineProgress) -> Unit
+    ): EngineDownloadOutcome {
+        val partFile = File(runtimeManager.tempDir, "${taskId}_${finalFile.nameWithoutExtension.take(16)}.part")
         var existingBytes = if (partFile.exists()) partFile.length() else 0L
 
-        try {
-            val reqBuilder = Request.Builder().url((validation as UrlValidationResult.Valid).normalizedUrl)
+        return try {
+            val reqBuilder = Request.Builder().url(normalizedUrl)
+            if (!refererUrl.isNullOrBlank() && UrlSecurityValidator.validateSyntax(refererUrl) is UrlValidationResult.Valid) {
+                reqBuilder.header("Referer", refererUrl)
+            }
             if (existingBytes > 0L) {
                 reqBuilder.header("Range", "bytes=$existingBytes-")
             }
 
             okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
                 if (response.code == 401 || response.code == 403) {
-                    return@withContext EngineDownloadOutcome.Failure(
+                    return EngineDownloadOutcome.Failure(
                         errorCode = "AUTH_REQUIRED",
                         message = "Server rejected request (HTTP ${response.code}).",
-                        suggestion = "Verify the link is publicly accessible and not behind an active login session."
+                        suggestion = "Verify the link is publicly accessible or try scanning with Termux yt-dlp."
                     )
                 }
                 if (response.code == 416) {
                     existingBytes = 0L
                     partFile.delete()
-                    return@withContext EngineDownloadOutcome.Failure(
+                    return EngineDownloadOutcome.Failure(
                         errorCode = "RANGE_RESET",
                         message = "Partial download range expired on server.",
                         suggestion = "Tap Retry to restart the download cleanly."
                     )
                 }
                 if (!response.isSuccessful && response.code != 206) {
-                    return@withContext EngineDownloadOutcome.Failure(
+                    return EngineDownloadOutcome.Failure(
                         errorCode = "HTTP_${response.code}",
                         message = "Server returned HTTP ${response.code} ${response.message}.",
                         suggestion = "Retry later or try scanning the webpage again for refreshed media links."
                     )
                 }
 
+                val respContentType = response.header("Content-Type").orEmpty().lowercase()
+                val expectingVideoOrAudio = expectedCategory in setOf("VIDEO", "LIVE_STREAM", "AUDIO")
+                if (expectingVideoOrAudio && (respContentType.contains("text/html") || respContentType.contains("application/xhtml") || respContentType.startsWith("image/"))) {
+                    partFile.delete()
+                    return EngineDownloadOutcome.Failure(
+                        errorCode = "WRONG_MEDIA_TYPE",
+                        message = "Source returned '${respContentType.substringBefore(";")}' instead of a $expectedCategory stream.",
+                        suggestion = "Scan the webpage to select the actual video stream or switch engine to Termux yt-dlp."
+                    )
+                }
+
                 val isResumed = response.code == 206
                 if (!isResumed) existingBytes = 0L
 
-                val body = response.body ?: return@withContext EngineDownloadOutcome.Failure(
+                val body = response.body ?: return EngineDownloadOutcome.Failure(
                     errorCode = "EMPTY_BODY",
                     message = "Server returned an empty response body.",
                     suggestion = "Check the URL or switch to another compatible engine."
@@ -180,9 +303,8 @@ class NativeHttpDownloadEngine(
                 val contentLen = body.contentLength()
                 val totalBytes = if (contentLen > 0) existingBytes + contentLen else -1L
 
-                // Storage pre-check
                 if (totalBytes > 0 && destDir.usableSpace < totalBytes + 16L * 1024L * 1024L) {
-                    return@withContext EngineDownloadOutcome.Failure(
+                    return EngineDownloadOutcome.Failure(
                         errorCode = "INSUFFICIENT_STORAGE",
                         message = "Not enough free storage space for this file.",
                         suggestion = "Free up space or clear temporary files in Settings."
@@ -200,13 +322,13 @@ class NativeHttpDownloadEngine(
                     var currentSpeed = 0L
 
                     body.byteStream().use { input ->
-                        while (isActive) {
-                            if (cancelledTasks.contains(request.taskId)) {
+                        while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive != false) {
+                            if (cancelledTasks.contains(taskId)) {
                                 partFile.delete()
-                                return@withContext EngineDownloadOutcome.Cancelled
+                                return EngineDownloadOutcome.Cancelled
                             }
-                            if (pausedTasks.contains(request.taskId)) {
-                                return@withContext EngineDownloadOutcome.Paused(downloaded)
+                            if (pausedTasks.contains(taskId)) {
+                                return EngineDownloadOutcome.Paused(downloaded)
                             }
                             val read = input.read(buffer)
                             if (read == -1) break
@@ -227,13 +349,13 @@ class NativeHttpDownloadEngine(
                                     (totalBytes - downloaded) / currentSpeed
                                 } else -1L
                                 val prog = EngineProgress(
-                                    taskId = request.taskId,
+                                    taskId = taskId,
                                     downloadedBytes = downloaded,
                                     totalBytes = totalBytes,
                                     speedBytesPerSec = currentSpeed,
                                     etaSeconds = eta
                                 )
-                                progressMap[request.taskId] = prog
+                                progressMap[taskId] = prog
                                 onProgress(prog)
                             }
                         }
@@ -246,14 +368,14 @@ class NativeHttpDownloadEngine(
                         partFile.delete()
                     }
                     val doneProg = EngineProgress(
-                        taskId = request.taskId,
+                        taskId = taskId,
                         downloadedBytes = finalSize,
                         totalBytes = finalSize,
                         speedBytesPerSec = 0L,
                         etaSeconds = 0L,
                         phaseLabel = "Completed"
                     )
-                    progressMap[request.taskId] = doneProg
+                    progressMap[taskId] = doneProg
                     onProgress(doneProg)
                     EngineDownloadOutcome.Success(finalFile.absolutePath, finalSize)
                 }

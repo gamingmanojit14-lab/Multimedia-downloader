@@ -50,7 +50,12 @@ class WebpageMediaScanner(
     private val engineCoordinator: EngineCoordinator
 ) {
     private val directMediaRegex = Regex(
-        """https?://[^\s"'<>\\)]+\.(?:mp4|m3u8|mpd|webm|m4v|mov|mp3|m4a|flac|wav|opus|ogg)(?:\?[^\s"'<>\\)]*)?""",
+        """https?://[^\s"'<>\\)]+\.(?:mp4|m3u8|mpd|webm|m4v|mov|mkv|mp3|m4a|flac|wav|opus|ogg)(?:\?[^\s"'<>\\)]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val scriptMediaKeyRegex = Regex(
+        """"(?:video_url|videoUrl|playbackUrl|hlsUrl|hls_url|dashUrl|mp4Url|mp4_url|streamUrl|stream_url|contentUrl|hd_src|sd_src|fallback_url)"\s*:\s*"(https?:[^"]+)"""",
         RegexOption.IGNORE_CASE
     )
 
@@ -74,265 +79,348 @@ class WebpageMediaScanner(
 
         onProgress(ScanProgressUpdate("Connecting securely to $domain…", 0.12f))
 
-        // Direct media URL shortcut check
+        // Direct media URL shortcut check (video, audio, playlist, or direct image)
         val lowerPath = validUrl.substringBefore("?").lowercase()
-        if (isDirectMediaExtension(lowerPath)) {
+        if (isDirectMediaExtension(lowerPath) || isDirectImageExtension(lowerPath)) {
             onProgress(ScanProgressUpdate("Probing direct media stream…", 0.45f))
-            val engine = engineCoordinator.selectEngineForUrl(validUrl)
-            val inspected = engine.inspect(validUrl)
-            return@withContext inspected.fold(
-                onSuccess = { res ->
-                    val itemId = UUID.randomUUID().toString()
-                    val cat = when {
-                        res.isLiveStream -> MediaCategory.LIVE_STREAM
-                        res.formats.all { it.isAudioOnly } -> MediaCategory.AUDIO
-                        else -> MediaCategory.VIDEO
-                    }
-                    val resLabels = res.formats.map { it.resolutionLabel }.distinct().ifEmpty { listOf("Best") }
-                    val item = MediaItemEntity(
-                        itemId = itemId,
-                        scanId = scanId,
-                        pageUrl = validUrl,
-                        mediaUrl = validUrl,
-                        normalizedUrl = UrlSecurityValidator.normalizeUrl(validUrl),
-                        title = res.title,
-                        thumbnailUrl = res.thumbnailUrl,
-                        sourceWebsite = res.sourceDomain,
-                        durationSeconds = res.durationSeconds,
-                        primaryFormat = res.primaryContainer,
-                        mediaType = cat.name,
-                        availableResolutionsCsv = resLabels.joinToString(","),
-                        videoCodec = res.formats.firstOrNull()?.videoCodec,
-                        audioCodec = res.formats.firstOrNull()?.audioCodec,
-                        fps = res.formats.firstOrNull()?.fps,
-                        estimatedSizeBytes = res.formats.firstOrNull()?.estimatedSizeBytes,
-                        sourceType = if (lowerPath.endsWith(".m3u8")) "HLS" else if (lowerPath.endsWith(".mpd")) "DASH" else "DIRECT",
-                        extractionStatus = if (res.isDrmProtected) "DRM Protected" else "Ready"
-                    )
-                    val formats = res.formats.map { it.toEntity(itemId) }
-                    if (res.isDrmProtected) {
-                        ScanProgressUpdate(
-                            statusLabel = "DRM-protected stream detected",
-                            progress = 1f,
-                            pageTitle = res.title,
-                            errorMessage = res.drmReason ?: "Encrypted or DRM-protected stream cannot be bypassed.",
-                            recoverySuggestion = "Only publicly accessible, non-DRM streams can be downloaded."
-                        )
-                    } else {
-                        ScanProgressUpdate(
-                            statusLabel = "Direct media ready",
-                            progress = 1f,
-                            pageTitle = res.title,
-                            discoveredItems = listOf(DiscoveredMediaBundle(item, formats))
-                        )
-                    }
-                },
-                onFailure = { err ->
-                    ScanProgressUpdate(
-                        statusLabel = "Inspection failed",
-                        progress = 1f,
-                        errorMessage = err.message ?: "Unable to inspect media stream.",
-                        recoverySuggestion = "Check network connectivity and confirm the URL is publicly accessible."
-                    )
-                }
-            ).also { onProgress(it) }
+            return@withContext probeDirectUrlAsScanResult(validUrl, scanId).also { onProgress(it) }
         }
 
-        // Step A: Fetch HTML via SSRF-safe OkHttpClient
-        val htmlResponse = try {
+        // Step A: Fetch HTML via SSRF-safe OkHttpClient, checking Content-Type before reading body
+        var htmlResponse = ""
+        var resolvedPageUrl = validUrl
+        var httpFailureCode: Int? = null
+        var httpFailureMessage: String? = null
+        var directContentTypeRedirectUrl: String? = null
+
+        try {
             val req = Request.Builder().url(validUrl).get().build()
             okHttpClient.newCall(req).execute().use { resp ->
+                resolvedPageUrl = resp.request.url.toString()
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
                 when {
+                    ct.startsWith("video/") || ct.startsWith("audio/") || ct.startsWith("image/") ||
+                        ct.contains("mpegurl") || ct.contains("dash+xml") || ct.contains("octet-stream") -> {
+                        directContentTypeRedirectUrl = resolvedPageUrl
+                    }
                     resp.code == 401 || resp.code == 403 -> {
-                        return@withContext ScanProgressUpdate(
-                            statusLabel = "Access restricted",
-                            progress = 1f,
-                            errorMessage = "Website rejected automated scan (HTTP ${resp.code}).",
-                            recoverySuggestion = "This page may require authentication or block automated clients."
-                        ).also { onProgress(it) }
+                        httpFailureCode = resp.code
+                        httpFailureMessage = "HTTP ${resp.code}"
                     }
                     !resp.isSuccessful -> {
-                        return@withContext ScanProgressUpdate(
-                            statusLabel = "Page load failed",
-                            progress = 1f,
-                            errorMessage = "Server returned HTTP ${resp.code} ${resp.message}.",
-                            recoverySuggestion = "Verify the URL in a browser and retry."
-                        ).also { onProgress(it) }
+                        httpFailureCode = resp.code
+                        httpFailureMessage = "HTTP ${resp.code} ${resp.message}"
                     }
-                    else -> resp.body?.string().orEmpty()
+                    else -> {
+                        htmlResponse = resp.body?.string().orEmpty()
+                    }
                 }
             }
         } catch (e: Exception) {
-            return@withContext ScanProgressUpdate(
-                statusLabel = "Network error",
-                progress = 1f,
-                errorMessage = e.message ?: "Failed to load webpage.",
-                recoverySuggestion = "Check your internet connection and verify the domain."
-            ).also { onProgress(it) }
+            httpFailureMessage = e.message ?: "Failed to load webpage."
         }
 
-        onProgress(ScanProgressUpdate("Parsing HTML, JSON-LD & embedded players…", 0.35f))
+        directContentTypeRedirectUrl?.let { mediaTarget ->
+            onProgress(ScanProgressUpdate("Direct media stream detected…", 0.55f))
+            return@withContext probeDirectUrlAsScanResult(mediaTarget, scanId).also { onProgress(it) }
+        }
 
-        val doc = Jsoup.parse(htmlResponse, validUrl)
-        val pageTitle = doc.title().ifBlank { domain }
-        val ogImage = doc.selectFirst("meta[property=og:image]")?.attr("abs:content")?.takeIf { it.isNotBlank() }
+        onProgress(ScanProgressUpdate("Parsing HTML, JSON-LD & embedded players…", 0.30f))
+
+        val doc = if (htmlResponse.isNotBlank()) Jsoup.parse(htmlResponse, resolvedPageUrl) else null
+        val pageTitle = doc?.title()?.takeIf { it.isNotBlank() } ?: domain
+        val ogImage = doc?.selectFirst("meta[property=og:image]")?.attr("abs:content")?.takeIf { it.isNotBlank() }
 
         val discoveredMap = LinkedHashMap<String, CandidateMedia>()
+        val embedCandidateUrls = LinkedHashSet<String>()
 
-        fun addCandidate(rawMediaUrl: String, title: String?, thumb: String?, category: MediaCategory, sourceType: String) {
+        fun addCandidate(
+            rawMediaUrl: String,
+            title: String?,
+            thumb: String?,
+            category: MediaCategory,
+            sourceType: String,
+            preProbedFormats: List<ParsedFormatVariant> = emptyList(),
+            durationSec: Long? = null,
+            pageOriginUrl: String = resolvedPageUrl
+        ) {
             val cleaned = rawMediaUrl.trim()
             if (cleaned.isBlank() || cleaned.startsWith("data:") || cleaned.startsWith("blob:")) return
-            val resolved = ManifestParser.resolveRelativeUrl(validUrl, cleaned)
+            val resolved = ManifestParser.resolveRelativeUrl(resolvedPageUrl, cleaned)
             if (UrlSecurityValidator.validateSyntax(resolved) !is UrlValidationResult.Valid) return
             val norm = UrlSecurityValidator.normalizeUrl(resolved)
-            if (!discoveredMap.containsKey(norm)) {
+            val existing = discoveredMap[norm]
+            if (existing == null) {
                 discoveredMap[norm] = CandidateMedia(
                     url = resolved,
                     normalizedUrl = norm,
+                    pageOriginUrl = pageOriginUrl,
                     title = title?.takeIf { it.isNotBlank() } ?: "$pageTitle — ${discoveredMap.size + 1}",
                     thumbnailUrl = thumb ?: ogImage,
                     category = category,
-                    sourceType = sourceType
+                    sourceType = sourceType,
+                    durationSeconds = durationSec,
+                    preProbedFormats = preProbedFormats
+                )
+            } else if (preProbedFormats.isNotEmpty() && existing.preProbedFormats.isEmpty()) {
+                discoveredMap[norm] = existing.copy(
+                    title = title?.takeIf { it.isNotBlank() } ?: existing.title,
+                    thumbnailUrl = thumb ?: existing.thumbnailUrl,
+                    category = category,
+                    sourceType = sourceType,
+                    durationSeconds = durationSec ?: existing.durationSeconds,
+                    preProbedFormats = preProbedFormats
                 )
             }
         }
 
-        // 1. <video> and nested <source>
-        doc.select("video").forEachIndexed { idx, videoEl ->
-            val poster = videoEl.attr("abs:poster").takeIf { it.isNotBlank() }
-            val vTitle = videoEl.attr("title").ifBlank { videoEl.attr("aria-label") }
-                .ifBlank { "$pageTitle — Video ${idx + 1}" }
-            val src = videoEl.attr("abs:src").ifBlank { videoEl.attr("data-src") }
-            if (src.isNotBlank()) addCandidate(src, vTitle, poster, inferCategory(src), inferSourceType(src))
-            videoEl.select("source").forEach { srcEl ->
-                val sUrl = srcEl.attr("abs:src").ifBlank { srcEl.attr("data-src") }
-                if (sUrl.isNotBlank()) addCandidate(sUrl, vTitle, poster, inferCategory(sUrl), inferSourceType(sUrl))
-            }
-        }
-
-        // 2. <audio> and nested <source>
-        doc.select("audio").forEachIndexed { idx, audioEl ->
-            val aTitle = audioEl.attr("title").ifBlank { "$pageTitle — Audio ${idx + 1}" }
-            val src = audioEl.attr("abs:src").ifBlank { audioEl.attr("data-src") }
-            if (src.isNotBlank()) addCandidate(src, aTitle, ogImage, MediaCategory.AUDIO, inferSourceType(src))
-            audioEl.select("source").forEach { srcEl ->
-                val sUrl = srcEl.attr("abs:src")
-                if (sUrl.isNotBlank()) addCandidate(sUrl, aTitle, ogImage, MediaCategory.AUDIO, inferSourceType(sUrl))
-            }
-        }
-
-        // 3. Open Graph & Twitter meta tags
-        listOf("meta[property=og:video]", "meta[property=og:video:url]", "meta[property=og:video:secure_url]", "meta[name=twitter:player:stream]")
-            .forEach { selector ->
-                doc.select(selector).forEach { el ->
-                    val content = el.attr("abs:content").ifBlank { el.attr("content") }
-                    if (content.isNotBlank()) {
-                        addCandidate(content, pageTitle, ogImage, inferCategory(content), inferSourceType(content))
+        if (doc != null) {
+            // 1. <video> and nested <source>
+            doc.select("video").forEachIndexed { idx, videoEl ->
+                val poster = videoEl.attr("abs:poster").takeIf { it.isNotBlank() }
+                val vTitle = videoEl.attr("title").ifBlank { videoEl.attr("aria-label") }
+                    .ifBlank { "$pageTitle — Video ${idx + 1}" }
+                listOf("abs:src", "abs:data-src", "abs:data-video", "abs:data-video-src", "abs:data-mp4", "abs:data-hls", "abs:data-url")
+                    .forEach { attrKey ->
+                        val src = videoEl.attr(attrKey)
+                        if (src.isNotBlank()) addCandidate(src, vTitle, poster, inferCategory(src, MediaCategory.VIDEO), inferSourceType(src))
+                    }
+                videoEl.select("source").forEach { srcEl ->
+                    listOf("abs:src", "abs:data-src", "abs:data-url").forEach { attrKey ->
+                        val sUrl = srcEl.attr(attrKey)
+                        if (sUrl.isNotBlank()) addCandidate(sUrl, vTitle, poster, inferCategory(sUrl, MediaCategory.VIDEO), inferSourceType(sUrl))
                     }
                 }
             }
 
-        // 4. JSON-LD VideoObject / AudioObject
-        doc.select("script[type=application/ld+json]").forEach { script ->
-            extractJsonLdMedia(script.data(), pageTitle, ogImage).forEach { cand ->
-                addCandidate(cand.url, cand.title, cand.thumbnailUrl, cand.category, cand.sourceType)
+            // 2. <audio> and nested <source>
+            doc.select("audio").forEachIndexed { idx, audioEl ->
+                val aTitle = audioEl.attr("title").ifBlank { "$pageTitle — Audio ${idx + 1}" }
+                listOf("abs:src", "abs:data-src").forEach { attrKey ->
+                    val src = audioEl.attr(attrKey)
+                    if (src.isNotBlank()) addCandidate(src, aTitle, ogImage, MediaCategory.AUDIO, inferSourceType(src))
+                }
+                audioEl.select("source").forEach { srcEl ->
+                    val sUrl = srcEl.attr("abs:src").ifBlank { srcEl.attr("abs:data-src") }
+                    if (sUrl.isNotBlank()) addCandidate(sUrl, aTitle, ogImage, MediaCategory.AUDIO, inferSourceType(sUrl))
+                }
+            }
+
+            // 3. Open Graph & Twitter meta tags
+            listOf(
+                "meta[property=og:video]",
+                "meta[property=og:video:url]",
+                "meta[property=og:video:secure_url]",
+                "meta[name=twitter:player:stream]"
+            ).forEach { selector ->
+                doc.select(selector).forEach { el ->
+                    val content = el.attr("abs:content").ifBlank { el.attr("content") }
+                    if (content.isNotBlank()) {
+                        addCandidate(content, pageTitle, ogImage, inferCategory(content, MediaCategory.VIDEO), inferSourceType(content))
+                    }
+                }
+            }
+            doc.select("meta[property=og:audio]").forEach { el ->
+                val content = el.attr("abs:content").ifBlank { el.attr("content") }
+                if (content.isNotBlank()) {
+                    addCandidate(content, "$pageTitle — Audio", ogImage, MediaCategory.AUDIO, inferSourceType(content))
+                }
+            }
+
+            // 4. JSON-LD VideoObject / AudioObject
+            doc.select("script[type=application/ld+json]").forEach { script ->
+                extractJsonLdMedia(script.data(), pageTitle, ogImage).forEach { cand ->
+                    addCandidate(cand.url, cand.title, cand.thumbnailUrl, cand.category, cand.sourceType)
+                }
+            }
+
+            // 5. Embedded video iframes (YouTube/Vimeo/Dailymotion/etc.)
+            doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
+                val iSrc = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
+                val lower = iSrc.lowercase()
+                if (lower.contains("youtube.com/embed") || lower.contains("youtu.be") ||
+                    lower.contains("player.vimeo.com") || lower.contains("dailymotion.com/embed") ||
+                    lower.contains("streamable.com")
+                ) {
+                    embedCandidateUrls.add(iSrc)
+                }
+            }
+
+            // 6. Direct media links (<a href> or inline regex + JSON-unescaped scripts)
+            doc.select("a[href]").forEach { anchor ->
+                val href = anchor.attr("abs:href")
+                val lp = href.substringBefore("?").lowercase()
+                if (isDirectMediaExtension(lp) && !isSegmentChunk(lp)) {
+                    addCandidate(href, anchor.text().ifBlank { null }, ogImage, inferCategory(href), inferSourceType(href))
+                }
+            }
+
+            val unescapedHtml = htmlResponse
+                .replace("\\/", "/")
+                .replace("\\u002F", "/", ignoreCase = true)
+                .replace("\\u0026", "&", ignoreCase = true)
+                .replace("&amp;", "&")
+
+            listOf(htmlResponse, unescapedHtml).forEach { corpus ->
+                directMediaRegex.findAll(corpus).forEach { match ->
+                    val u = match.value
+                    if (!isSegmentChunk(u.substringBefore("?").lowercase())) {
+                        addCandidate(u, null, ogImage, inferCategory(u, MediaCategory.VIDEO), inferSourceType(u))
+                    }
+                }
+                scriptMediaKeyRegex.findAll(corpus).forEach { match ->
+                    val u = match.groupValues.getOrNull(1).orEmpty()
+                    if (u.isNotBlank() && !isSegmentChunk(u.substringBefore("?").lowercase()) && !isDirectImageExtension(u.substringBefore("?").lowercase())) {
+                        addCandidate(u, "$pageTitle — Video Stream", ogImage, inferCategory(u, MediaCategory.VIDEO), inferSourceType(u))
+                    }
+                }
             }
         }
 
-        // 5. Direct media links (<a href> or inline regex)
-        doc.select("a[href]").forEach { anchor ->
-            val href = anchor.attr("abs:href")
-            if (isDirectMediaExtension(href.substringBefore("?").lowercase())) {
-                addCandidate(href, anchor.text().ifBlank { null }, ogImage, inferCategory(href), inferSourceType(href))
-            }
-        }
-        directMediaRegex.findAll(htmlResponse).forEach { match ->
-            val u = match.value
-            addCandidate(u, null, ogImage, inferCategory(u), inferSourceType(u))
-        }
-
-        // 6. Gallery <img> discovery (filtering small icons/avatars)
-        doc.select("img[src], img[data-src]").forEachIndexed { idx, img ->
-            val src = img.attr("abs:src").ifBlank { img.attr("abs:data-src") }
-            val lower = src.lowercase()
-            val w = img.attr("width").toIntOrNull() ?: 0
-            val h = img.attr("height").toIntOrNull() ?: 0
-            val looksTiny = (w in 1..64) || (h in 1..64) || lower.contains("favicon") || lower.contains("sprite") || lower.contains("pixel")
-            if (src.isNotBlank() && !looksTiny && (lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png") || lower.contains(".webp"))) {
-                val alt = img.attr("alt").ifBlank { "$pageTitle — Image ${idx + 1}" }
-                addCandidate(src, alt, src, MediaCategory.IMAGE, "IMAGE")
-            }
-        }
-
-        // Step B: WebView JS-rendered DOM + network sniffer (catches dynamic video & adaptive streams)
-        if (useWebViewSniffer) {
-            onProgress(
-                ScanProgressUpdate(
-                    statusLabel = "Inspecting JS-rendered DOM & dynamic streams…",
-                    progress = 0.60f,
-                    pageTitle = pageTitle
-                )
-            )
-            val webViewHits = sniffWithHeadlessWebView(validUrl)
-            webViewHits.forEach { hit ->
-                addCandidate(hit.url, hit.title, hit.poster ?: ogImage, inferCategory(hit.url), inferSourceType(hit.url))
-            }
-        }
-
-        // Step B2: Termux yt-dlp extraction when authorized & installed
+        // Step B: Termux yt-dlp extraction BEFORE collecting page <img> tags
         val ytDlpEngine = engineCoordinator.getEngineById("yt-dlp")
         if (ytDlpEngine.isAvailable()) {
             onProgress(
                 ScanProgressUpdate(
-                    statusLabel = "Querying Termux yt-dlp extractor…",
-                    progress = 0.72f,
+                    statusLabel = "Querying Termux yt-dlp video extractor…",
+                    progress = 0.52f,
                     pageTitle = pageTitle
                 )
             )
-            ytDlpEngine.inspect(validUrl).onSuccess { inspected ->
-                inspected.formats.forEach { fmt ->
-                    val label = if (fmt.isAudioOnly) "Audio" else fmt.resolutionLabel
-                    addCandidate(
-                        fmt.streamUrl,
-                        "${inspected.title} ($label)",
-                        inspected.thumbnailUrl ?: ogImage,
-                        if (fmt.isAudioOnly) MediaCategory.AUDIO else MediaCategory.VIDEO,
-                        if (inspected.isLiveStream) "LIVE" else "yt-dlp"
-                    )
+            val targetsToInspect = listOf(resolvedPageUrl) + embedCandidateUrls.take(3)
+            for (target in targetsToInspect) {
+                ytDlpEngine.inspect(target).onSuccess { inspected ->
+                    if (inspected.formats.isNotEmpty() && !inspected.isDrmProtected) {
+                        val bestAudioUrl = inspected.formats.firstOrNull { it.isAudioOnly }?.streamUrl
+                        val enrichedFormats = inspected.formats.map { fmt ->
+                            if (fmt.isVideoOnly && fmt.companionAudioUrl == null && bestAudioUrl != null) {
+                                fmt.copy(companionAudioUrl = bestAudioUrl)
+                            } else fmt
+                        }
+                        val videoFormats = enrichedFormats.filter { !it.isAudioOnly }
+                        val audioFormats = enrichedFormats.filter { it.isAudioOnly }
+
+                        if (videoFormats.isNotEmpty()) {
+                            addCandidate(
+                                rawMediaUrl = target,
+                                title = inspected.title,
+                                thumb = inspected.thumbnailUrl ?: ogImage,
+                                category = if (inspected.isLiveStream) MediaCategory.LIVE_STREAM else MediaCategory.VIDEO,
+                                sourceType = "yt-dlp",
+                                preProbedFormats = enrichedFormats,
+                                durationSec = inspected.durationSeconds,
+                                pageOriginUrl = target
+                            )
+                        } else if (audioFormats.isNotEmpty()) {
+                            addCandidate(
+                                rawMediaUrl = target,
+                                title = inspected.title,
+                                thumb = inspected.thumbnailUrl ?: ogImage,
+                                category = MediaCategory.AUDIO,
+                                sourceType = "yt-dlp",
+                                preProbedFormats = audioFormats,
+                                durationSec = inspected.durationSeconds,
+                                pageOriginUrl = target
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step C: WebView JS-rendered DOM + network sniffer (BEFORE <img> tags so dynamic videos aren't crowded out)
+        if (useWebViewSniffer) {
+            onProgress(
+                ScanProgressUpdate(
+                    statusLabel = "Inspecting JS-rendered DOM & dynamic video streams…",
+                    progress = 0.70f,
+                    pageTitle = pageTitle
+                )
+            )
+            val webViewHits = sniffWithHeadlessWebView(resolvedPageUrl)
+            webViewHits.forEach { hit ->
+                val cat = inferCategory(hit.url, hit.fallbackCategory)
+                addCandidate(
+                    rawMediaUrl = hit.url,
+                    title = hit.title,
+                    thumb = hit.poster ?: ogImage,
+                    category = cat,
+                    sourceType = inferSourceType(hit.url)
+                )
+            }
+        }
+
+        // Step D: Gallery <img> discovery AFTER video/audio discovery
+        if (doc != null) {
+            doc.select("img[src], img[data-src]").forEachIndexed { idx, img ->
+                val src = img.attr("abs:src").ifBlank { img.attr("abs:data-src") }
+                val lower = src.substringBefore("?").lowercase()
+                val w = img.attr("width").toIntOrNull() ?: 0
+                val h = img.attr("height").toIntOrNull() ?: 0
+                val looksTiny = (w in 1..64) || (h in 1..64) ||
+                    lower.contains("favicon") || lower.contains("sprite") || lower.contains("pixel") || lower.contains("icon")
+                if (src.isNotBlank() && !looksTiny && isDirectImageExtension(lower)) {
+                    val alt = img.attr("alt").ifBlank { "$pageTitle — Image ${idx + 1}" }
+                    addCandidate(src, alt, src, MediaCategory.IMAGE, "IMAGE")
                 }
             }
         }
 
         if (discoveredMap.isEmpty()) {
+            val errTitle = when {
+                httpFailureCode == 401 || httpFailureCode == 403 ->
+                    "Website restricted automated scan ($httpFailureMessage)."
+                httpFailureMessage != null ->
+                    "Scan failed ($httpFailureMessage) — no embedded video or audio streams found."
+                else ->
+                    "No public video, audio, or image streams were discovered on $domain."
+            }
             return@withContext ScanProgressUpdate(
                 statusLabel = "No downloadable media found",
                 progress = 1f,
                 pageTitle = pageTitle,
-                errorMessage = "No public video, audio, or image streams were discovered on $domain.",
-                recoverySuggestion = "Some sites load encrypted DRM blobs or require user login. Try pasting a direct stream URL or enabling Termux yt-dlp."
+                errorMessage = errTitle,
+                recoverySuggestion = if (!ytDlpEngine.isAvailable()) {
+                    "Enable Termux yt-dlp in Setup Wizard/Engine Manager for dynamic video sites, or paste a direct .mp4 / .m3u8 URL."
+                } else {
+                    "Some sites protect streams behind login or DRM. Try pasting a direct stream URL."
+                }
             ).also { onProgress(it) }
         }
 
         onProgress(
             ScanProgressUpdate(
-                statusLabel = "Extracting individual stream formats (${discoveredMap.size} items)…",
-                progress = 0.80f,
+                statusLabel = "Preparing stream formats (${discoveredMap.size} discovered)…",
+                progress = 0.84f,
                 pageTitle = pageTitle
             )
         )
 
-        // Step C: Probe each discovered video/audio independently (up to 60 items)
+        // Prioritize Video / Live / Audio FIRST so images never push videos out of the list
+        val priorityMedia = discoveredMap.values
+            .filter { it.category != MediaCategory.IMAGE }
+            .sortedBy { candidatePriorityRank(it) }
+            .take(45)
+        val imageMedia = discoveredMap.values
+            .filter { it.category == MediaCategory.IMAGE }
+            .take((60 - priorityMedia.size).coerceAtLeast(15))
+
+        val candidates = (priorityMedia + imageMedia).take(60)
         val bundles = mutableListOf<DiscoveredMediaBundle>()
-        val candidates = discoveredMap.values.take(60)
+
         for (cand in candidates) {
             val itemId = UUID.randomUUID().toString()
-            val formats = probeCandidateFormats(itemId, cand)
+            val formats = if (cand.preProbedFormats.isNotEmpty()) {
+                cand.preProbedFormats.map { it.toEntity(itemId) }
+            } else {
+                probeCandidateFormats(itemId, cand)
+            }
             val resLabels = formats.map { it.resolutionLabel }.distinct().ifEmpty { listOf("Best") }
-            val firstFmt = formats.firstOrNull()
+            val firstFmt = formats.firstOrNull { !it.isAudioOnly } ?: formats.firstOrNull()
             val item = MediaItemEntity(
                 itemId = itemId,
                 scanId = scanId,
-                pageUrl = validUrl,
+                pageUrl = cand.pageOriginUrl,
                 mediaUrl = cand.url,
                 normalizedUrl = cand.normalizedUrl,
                 title = cand.title,
@@ -352,14 +440,99 @@ class WebpageMediaScanner(
             bundles.add(DiscoveredMediaBundle(item, formats))
         }
 
+        val vCount = bundles.count { it.item.mediaType == MediaCategory.VIDEO.name || it.item.mediaType == MediaCategory.LIVE_STREAM.name }
+        val aCount = bundles.count { it.item.mediaType == MediaCategory.AUDIO.name }
+        val iCount = bundles.count { it.item.mediaType == MediaCategory.IMAGE.name }
         val finalState = ScanProgressUpdate(
-            statusLabel = "Scan complete — ${bundles.size} media items discovered",
+            statusLabel = "Found $vCount video(s), $aCount audio, $iCount image(s)",
             progress = 1f,
             pageTitle = pageTitle,
             discoveredItems = bundles
         )
         onProgress(finalState)
         finalState
+    }
+
+    private suspend fun probeDirectUrlAsScanResult(validUrl: String, scanId: String): ScanProgressUpdate {
+        val engine = engineCoordinator.selectEngineForUrl(validUrl)
+        val inspected = engine.inspect(validUrl)
+        return inspected.fold(
+            onSuccess = { res ->
+                val itemId = UUID.randomUUID().toString()
+                val lowerPath = validUrl.substringBefore("?").lowercase()
+                val cat = when {
+                    res.isLiveStream -> MediaCategory.LIVE_STREAM
+                    res.primaryContainer in setOf("JPG", "JPEG", "PNG", "WEBP", "GIF") || isDirectImageExtension(lowerPath) -> MediaCategory.IMAGE
+                    res.formats.isNotEmpty() && res.formats.all { it.isAudioOnly } -> MediaCategory.AUDIO
+                    else -> MediaCategory.VIDEO
+                }
+                val resLabels = res.formats.map { it.resolutionLabel }.distinct().ifEmpty {
+                    listOf(if (cat == MediaCategory.IMAGE) "Original" else "Best")
+                }
+                val firstFmt = res.formats.firstOrNull { !it.isAudioOnly } ?: res.formats.firstOrNull()
+                val item = MediaItemEntity(
+                    itemId = itemId,
+                    scanId = scanId,
+                    pageUrl = validUrl,
+                    mediaUrl = validUrl,
+                    normalizedUrl = UrlSecurityValidator.normalizeUrl(validUrl),
+                    title = res.title,
+                    thumbnailUrl = if (cat == MediaCategory.IMAGE) validUrl else res.thumbnailUrl,
+                    sourceWebsite = res.sourceDomain,
+                    durationSeconds = res.durationSeconds,
+                    primaryFormat = res.primaryContainer,
+                    mediaType = cat.name,
+                    availableResolutionsCsv = resLabels.joinToString(","),
+                    videoCodec = firstFmt?.videoCodec,
+                    audioCodec = firstFmt?.audioCodec,
+                    fps = firstFmt?.fps,
+                    estimatedSizeBytes = firstFmt?.estimatedSizeBytes,
+                    sourceType = when {
+                        lowerPath.endsWith(".m3u8") -> "HLS"
+                        lowerPath.endsWith(".mpd") -> "DASH"
+                        cat == MediaCategory.IMAGE -> "IMAGE"
+                        else -> "DIRECT"
+                    },
+                    extractionStatus = if (res.isDrmProtected) "DRM Protected" else "Ready"
+                )
+                val formats = res.formats.map { it.toEntity(itemId) }
+                if (res.isDrmProtected) {
+                    ScanProgressUpdate(
+                        statusLabel = "DRM-protected stream detected",
+                        progress = 1f,
+                        pageTitle = res.title,
+                        errorMessage = res.drmReason ?: "Encrypted or DRM-protected stream cannot be bypassed.",
+                        recoverySuggestion = "Only publicly accessible, non-DRM streams can be downloaded."
+                    )
+                } else {
+                    ScanProgressUpdate(
+                        statusLabel = "Direct ${cat.name.lowercase()} ready",
+                        progress = 1f,
+                        pageTitle = res.title,
+                        discoveredItems = listOf(DiscoveredMediaBundle(item, formats))
+                    )
+                }
+            },
+            onFailure = { err ->
+                ScanProgressUpdate(
+                    statusLabel = "Inspection failed",
+                    progress = 1f,
+                    errorMessage = err.message ?: "Unable to inspect media stream.",
+                    recoverySuggestion = "Check network connectivity and confirm the URL is publicly accessible."
+                )
+            }
+        )
+    }
+
+    private fun candidatePriorityRank(cand: CandidateMedia): Int {
+        return when {
+            cand.sourceType == "yt-dlp" -> 0
+            cand.category == MediaCategory.LIVE_STREAM -> 1
+            cand.sourceType in setOf("HLS", "DASH") -> 2
+            cand.category == MediaCategory.VIDEO -> 3
+            cand.category == MediaCategory.AUDIO -> 4
+            else -> 5
+        }
     }
 
     private fun probeCandidateFormats(itemId: String, cand: CandidateMedia): List<MediaFormatEntity> {
@@ -430,7 +603,7 @@ class WebpageMediaScanner(
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun sniffWithHeadlessWebView(pageUrl: String): List<WebViewHit> {
-        return withTimeoutOrNull(8500L) {
+        return withTimeoutOrNull(9500L) {
             suspendCancellableCoroutine { cont ->
                 val mainHandler = Handler(Looper.getMainLooper())
                 mainHandler.post {
@@ -444,6 +617,8 @@ class WebpageMediaScanner(
                             settings.allowContentAccess = false
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             settings.mediaPlaybackRequiresUserGesture = true
+                            settings.userAgentString =
+                                "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
                         }
 
                         fun finishOnce() {
@@ -461,9 +636,19 @@ class WebpageMediaScanner(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val url = request?.url?.toString() ?: return null
-                                val lower = url.substringBefore("?").lowercase()
-                                if (isDirectMediaExtension(lower)) {
-                                    hits[url] = WebViewHit(url = url, title = null, poster = null)
+                                val lowerPath = url.substringBefore("?").lowercase()
+                                val accept = request.requestHeaders?.entries
+                                    ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+                                    ?.value?.lowercase().orEmpty()
+                                val looksLikeVideoStream =
+                                    (isDirectMediaExtension(lowerPath) && !isSegmentChunk(lowerPath)) ||
+                                        lowerPath.contains("/videoplayback") ||
+                                        accept.startsWith("video/") ||
+                                        accept.startsWith("audio/")
+
+                                if (looksLikeVideoStream) {
+                                    val fallbackCat = if (accept.startsWith("audio/")) MediaCategory.AUDIO else MediaCategory.VIDEO
+                                    hits[url] = WebViewHit(url = url, title = null, poster = null, fallbackCategory = fallbackCat)
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }
@@ -472,12 +657,28 @@ class WebpageMediaScanner(
                                 val js = """
                                     (function() {
                                       var out = [];
-                                      document.querySelectorAll('video, source, audio').forEach(function(el) {
-                                        var src = el.currentSrc || el.src || el.getAttribute('data-src');
-                                        if (src && !src.startsWith('blob:') && !src.startsWith('data:')) {
-                                          out.push({url: src, title: el.title || document.title, poster: el.poster || ''});
-                                        }
+                                      var seen = {};
+                                      function pushItem(u, t, p, cat) {
+                                        if (!u || u.startsWith('blob:') || u.startsWith('data:') || seen[u]) return;
+                                        seen[u] = true;
+                                        out.push({url: u, title: t || document.title || '', poster: p || '', category: cat || 'VIDEO'});
+                                      }
+                                      document.querySelectorAll('video, source').forEach(function(el) {
+                                        var src = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-video-src') || el.getAttribute('data-mp4');
+                                        pushItem(src, el.title || document.title, el.poster || '', 'VIDEO');
                                       });
+                                      document.querySelectorAll('audio, audio source').forEach(function(el) {
+                                        var src = el.currentSrc || el.src || el.getAttribute('data-src');
+                                        pushItem(src, el.title || document.title, '', 'AUDIO');
+                                      });
+                                      if (window.performance && performance.getEntriesByType) {
+                                        performance.getEntriesByType('resource').forEach(function(r) {
+                                          var n = r.name || '';
+                                          if (/\.(mp4|m3u8|mpd|webm|m4v|mov|mp3|m4a)(\?|$)/i.test(n)) {
+                                            pushItem(n, document.title, '', 'VIDEO');
+                                          }
+                                        });
+                                      }
                                       return JSON.stringify(out);
                                     })();
                                 """.trimIndent()
@@ -492,16 +693,19 @@ class WebpageMediaScanner(
                                                 val obj = arr.getJSONObject(i)
                                                 val u = obj.optString("url")
                                                 if (u.isNotBlank()) {
+                                                    val catStr = obj.optString("category", "VIDEO")
+                                                    val cat = runCatching { MediaCategory.valueOf(catStr) }.getOrDefault(MediaCategory.VIDEO)
                                                     hits[u] = WebViewHit(
                                                         url = u,
                                                         title = obj.optString("title").takeIf { it.isNotBlank() },
-                                                        poster = obj.optString("poster").takeIf { it.isNotBlank() }
+                                                        poster = obj.optString("poster").takeIf { it.isNotBlank() },
+                                                        fallbackCategory = cat
                                                     )
                                                 }
                                             }
                                         }
                                     }
-                                    mainHandler.postDelayed({ finishOnce() }, 900L)
+                                    mainHandler.postDelayed({ finishOnce() }, 1400L)
                                 } ?: finishOnce()
                             }
                         }
@@ -524,29 +728,36 @@ class WebpageMediaScanner(
 
     private fun extractJsonLdMedia(jsonRaw: String, pageTitle: String, ogImage: String?): List<CandidateMedia> {
         val list = mutableListOf<CandidateMedia>()
+        fun collectFromObj(obj: JSONObject) {
+            val contentUrl = obj.optString("contentUrl").ifBlank { obj.optString("embedUrl") }
+            if (contentUrl.isNotBlank()) {
+                list.add(
+                    CandidateMedia(
+                        url = contentUrl,
+                        normalizedUrl = UrlSecurityValidator.normalizeUrl(contentUrl),
+                        pageOriginUrl = contentUrl,
+                        title = obj.optString("name").ifBlank { pageTitle },
+                        thumbnailUrl = obj.optString("thumbnailUrl").ifBlank { ogImage },
+                        category = inferCategory(contentUrl, MediaCategory.VIDEO),
+                        sourceType = inferSourceType(contentUrl)
+                    )
+                )
+            }
+            obj.optJSONArray("@graph")?.let { graph ->
+                for (i in 0 until graph.length()) {
+                    graph.optJSONObject(i)?.let(::collectFromObj)
+                }
+            }
+        }
         runCatching {
             val trimmed = jsonRaw.trim()
-            val objects = if (trimmed.startsWith("[")) {
+            if (trimmed.startsWith("[")) {
                 val arr = JSONArray(trimmed)
-                (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-            } else if (trimmed.startsWith("{")) {
-                listOf(JSONObject(trimmed))
-            } else emptyList()
-
-            for (obj in objects) {
-                val contentUrl = obj.optString("contentUrl")
-                if (contentUrl.isNotBlank()) {
-                    list.add(
-                        CandidateMedia(
-                            url = contentUrl,
-                            normalizedUrl = UrlSecurityValidator.normalizeUrl(contentUrl),
-                            title = obj.optString("name").ifBlank { pageTitle },
-                            thumbnailUrl = obj.optString("thumbnailUrl").ifBlank { ogImage },
-                            category = inferCategory(contentUrl),
-                            sourceType = inferSourceType(contentUrl)
-                        )
-                    )
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let(::collectFromObj)
                 }
+            } else if (trimmed.startsWith("{")) {
+                collectFromObj(JSONObject(trimmed))
             }
         }
         return list
@@ -554,18 +765,27 @@ class WebpageMediaScanner(
 
     private fun isDirectMediaExtension(lowerPath: String): Boolean {
         return listOf(
-            ".mp4", ".m3u8", ".mpd", ".webm", ".m4v", ".mov",
+            ".mp4", ".m3u8", ".mpd", ".webm", ".m4v", ".mov", ".mkv",
             ".mp3", ".m4a", ".flac", ".wav", ".opus", ".ogg"
         ).any { lowerPath.endsWith(it) }
     }
 
-    private fun inferCategory(url: String): MediaCategory {
+    private fun isDirectImageExtension(lowerPath: String): Boolean {
+        return listOf(".jpg", ".jpeg", ".png", ".webp", ".gif").any { lowerPath.endsWith(it) }
+    }
+
+    private fun isSegmentChunk(lowerPath: String): Boolean {
+        return lowerPath.endsWith(".ts") || lowerPath.endsWith(".m4s")
+    }
+
+    private fun inferCategory(url: String, defaultCategory: MediaCategory = MediaCategory.VIDEO): MediaCategory {
         val p = url.substringBefore("?").lowercase()
         return when {
             p.endsWith(".mp3") || p.endsWith(".m4a") || p.endsWith(".flac") ||
                 p.endsWith(".wav") || p.endsWith(".opus") || p.endsWith(".ogg") -> MediaCategory.AUDIO
-            p.endsWith(".jpg") || p.endsWith(".jpeg") || p.endsWith(".png") || p.endsWith(".webp") -> MediaCategory.IMAGE
-            else -> MediaCategory.VIDEO
+            p.endsWith(".jpg") || p.endsWith(".jpeg") || p.endsWith(".png") ||
+                p.endsWith(".webp") || p.endsWith(".gif") -> MediaCategory.IMAGE
+            else -> defaultCategory
         }
     }
 
@@ -576,8 +796,9 @@ class WebpageMediaScanner(
             p.endsWith(".mpd") -> "DASH"
             p.endsWith(".mp4") -> "MP4"
             p.endsWith(".webm") -> "WebM"
+            p.endsWith(".mkv") -> "MKV"
             p.endsWith(".mp3") || p.endsWith(".m4a") -> "Audio"
-            p.endsWith(".jpg") || p.endsWith(".png") || p.endsWith(".webp") -> "Image"
+            p.endsWith(".jpg") || p.endsWith(".jpeg") || p.endsWith(".png") || p.endsWith(".webp") || p.endsWith(".gif") -> "Image"
             else -> "Stream"
         }
     }
@@ -590,6 +811,7 @@ class WebpageMediaScanner(
             p.endsWith(".webm") -> "WEBM"
             p.endsWith(".mkv") -> "MKV"
             p.endsWith(".mov") -> "MOV"
+            p.endsWith(".m4v") -> "M4V"
             p.endsWith(".mp3") -> "MP3"
             p.endsWith(".m4a") -> "M4A"
             p.endsWith(".flac") -> "FLAC"
@@ -598,6 +820,7 @@ class WebpageMediaScanner(
             p.endsWith(".ogg") -> "OGG"
             p.endsWith(".png") -> "PNG"
             p.endsWith(".webp") -> "WEBP"
+            p.endsWith(".gif") -> "GIF"
             p.endsWith(".jpg") || p.endsWith(".jpeg") -> "JPG"
             else -> "MP4"
         }
@@ -628,17 +851,20 @@ class WebpageMediaScanner(
     private data class CandidateMedia(
         val url: String,
         val normalizedUrl: String,
+        val pageOriginUrl: String,
         val title: String,
         val thumbnailUrl: String?,
         val category: MediaCategory,
         val sourceType: String,
         var durationSeconds: Long? = null,
-        var isDrm: Boolean = false
+        var isDrm: Boolean = false,
+        val preProbedFormats: List<ParsedFormatVariant> = emptyList()
     )
 
     private data class WebViewHit(
         val url: String,
         val title: String?,
-        val poster: String?
+        val poster: String?,
+        val fallbackCategory: MediaCategory = MediaCategory.VIDEO
     )
 }

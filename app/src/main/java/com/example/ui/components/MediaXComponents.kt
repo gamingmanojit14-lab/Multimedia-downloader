@@ -376,6 +376,33 @@ fun MediaDiscoveryCard(
                         )
                     }
 
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        color = when (category) {
+                            MediaCategory.VIDEO, MediaCategory.PLAYLIST -> MaterialTheme.colorScheme.primary.copy(alpha = 0.90f)
+                            MediaCategory.LIVE_STREAM -> extColors.error.copy(alpha = 0.90f)
+                            MediaCategory.AUDIO -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.90f)
+                            MediaCategory.IMAGE, MediaCategory.DOCUMENT -> Color.Black.copy(alpha = 0.72f)
+                        }
+                    ) {
+                        Text(
+                            text = when (category) {
+                                MediaCategory.VIDEO -> "VIDEO"
+                                MediaCategory.LIVE_STREAM -> "LIVE"
+                                MediaCategory.AUDIO -> "AUDIO"
+                                MediaCategory.IMAGE -> "IMAGE"
+                                MediaCategory.PLAYLIST -> "PLAYLIST"
+                                MediaCategory.DOCUMENT -> "DOC"
+                            },
+                            style = MonoTextStyles.badge,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+
                     item.durationSeconds?.let { sec ->
                         Surface(
                             modifier = Modifier

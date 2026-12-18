@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.local.entity.MediaCategory
 import com.example.data.local.entity.MediaFormatEntity
 import com.example.data.local.entity.MediaItemEntity
 import com.example.domain.media.ResolutionSelectorLogic
@@ -103,12 +104,19 @@ fun ResolutionSelectorSheet(
     val extColors = LocalMediaXColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var streamMode by remember { mutableStateOf(StreamMode.VIDEO_AUDIO) }
-    var requestedResolution by remember { mutableStateOf(initialResolution) }
-    var selectedContainer by remember { mutableStateOf(initialContainer) }
-    var selectedVideoCodec by remember { mutableStateOf(item.videoCodec ?: "Auto") }
-    var selectedAudioCodec by remember { mutableStateOf(item.audioCodec ?: "Auto") }
-    var showAdvancedSection by remember { mutableStateOf(isAdvancedMode) }
+    val isImageItem = item.mediaType == MediaCategory.IMAGE.name
+    val isAudioItem = item.mediaType == MediaCategory.AUDIO.name
+
+    var streamMode by remember(item.itemId) {
+        mutableStateOf(if (isAudioItem) StreamMode.AUDIO_ONLY else StreamMode.VIDEO_AUDIO)
+    }
+    var requestedResolution by remember(item.itemId) {
+        mutableStateOf(if (isImageItem) "Original" else initialResolution)
+    }
+    var selectedContainer by remember(item.itemId) { mutableStateOf(initialContainer) }
+    var selectedVideoCodec by remember(item.itemId) { mutableStateOf(item.videoCodec ?: "Auto") }
+    var selectedAudioCodec by remember(item.itemId) { mutableStateOf(item.audioCodec ?: "Auto") }
+    var showAdvancedSection by remember(item.itemId) { mutableStateOf(isAdvancedMode && !isImageItem) }
     var customWidth by remember { mutableStateOf("") }
     var customHeight by remember { mutableStateOf("") }
     var customFps by remember { mutableStateOf(item.fps?.toString().orEmpty()) }
@@ -182,40 +190,42 @@ fun ResolutionSelectorSheet(
                 }
             }
 
-            // Stream Mode Segmented Buttons
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val modes = listOf(
-                    StreamMode.VIDEO_AUDIO to "Video + Audio",
-                    StreamMode.VIDEO_ONLY to "Video Only",
-                    StreamMode.AUDIO_ONLY to "Audio Only"
-                )
-                modes.forEachIndexed { idx, (mode, label) ->
-                    SegmentedButton(
-                        selected = streamMode == mode,
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            streamMode = mode
-                            if (mode == StreamMode.AUDIO_ONLY) {
-                                requestedResolution = "Audio Only"
-                                if (selectedContainer in ResolutionSelectorLogic.videoContainers) {
-                                    selectedContainer = "M4A"
+            // Stream Mode Segmented Buttons (hidden for image items)
+            if (!isImageItem) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val modes = listOf(
+                        StreamMode.VIDEO_AUDIO to "Video + Audio",
+                        StreamMode.VIDEO_ONLY to "Video Only",
+                        StreamMode.AUDIO_ONLY to "Audio Only"
+                    )
+                    modes.forEachIndexed { idx, (mode, label) ->
+                        SegmentedButton(
+                            selected = streamMode == mode,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                streamMode = mode
+                                if (mode == StreamMode.AUDIO_ONLY) {
+                                    requestedResolution = "Audio Only"
+                                    if (selectedContainer in ResolutionSelectorLogic.videoContainers) {
+                                        selectedContainer = "M4A"
+                                    }
+                                } else if (requestedResolution == "Audio Only") {
+                                    requestedResolution = formats.firstOrNull { !it.isAudioOnly }?.resolutionLabel ?: "Best"
+                                    if (selectedContainer in ResolutionSelectorLogic.audioContainers) {
+                                        selectedContainer = "MP4"
+                                    }
                                 }
-                            } else if (requestedResolution == "Audio Only") {
-                                requestedResolution = formats.firstOrNull { !it.isAudioOnly }?.resolutionLabel ?: "Best"
-                                if (selectedContainer in ResolutionSelectorLogic.audioContainers) {
-                                    selectedContainer = "MP4"
-                                }
-                            }
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size)
-                    ) {
-                        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size)
+                        ) {
+                            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
                     }
                 }
             }
 
             // Exact Resolution Selector Grid
-            if (streamMode != StreamMode.AUDIO_ONLY) {
+            if (streamMode != StreamMode.AUDIO_ONLY && !isImageItem) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = "Resolution (verified from source formats)",
@@ -281,7 +291,7 @@ fun ResolutionSelectorSheet(
             }
 
             // Inline Amber Callout Banner if requested resolution is unavailable (never silently substituted)
-            AnimatedVisibility(visible = !resolutionResult.isAvailable && !resolutionResult.warningMessage.isNullOrBlank()) {
+            AnimatedVisibility(visible = !isImageItem && !resolutionResult.isAvailable && !resolutionResult.warningMessage.isNullOrBlank()) {
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = extColors.warning.copy(alpha = 0.14f),
@@ -312,6 +322,7 @@ fun ResolutionSelectorSheet(
             }
 
             // Expandable Advanced Format Section
+            if (!isImageItem) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
@@ -434,12 +445,13 @@ fun ResolutionSelectorSheet(
                     }
                 }
             }
+            }
 
             // Format Preview Footer + Full-width Start Download Button
             val matchedFmt = resolutionResult.exactMatch
             val estBytes = matchedFmt?.estimatedSizeBytes ?: item.estimatedSizeBytes
             val estText = estBytes?.let { " • Est. ${formatByteCount(it)}" }.orEmpty()
-            val mergeNote = if (matchedFmt?.requiresAudioMerge == true && streamMode == StreamMode.VIDEO_AUDIO) {
+            val mergeNote = if (!isImageItem && matchedFmt?.requiresAudioMerge == true && streamMode == StreamMode.VIDEO_AUDIO) {
                 " → MediaMuxer Merge $selectedContainer"
             } else " → $selectedContainer"
 
@@ -448,7 +460,11 @@ fun ResolutionSelectorSheet(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
             ) {
                 Text(
-                    text = "Preview: ${matchedFmt?.resolutionLabel ?: requestedResolution} (${matchedFmt?.videoCodec ?: selectedVideoCodec} + ${matchedFmt?.audioCodec ?: selectedAudioCodec})$mergeNote$estText",
+                    text = if (isImageItem) {
+                        "Preview: Original Image ($selectedContainer)$estText"
+                    } else {
+                        "Preview: ${matchedFmt?.resolutionLabel ?: requestedResolution} (${matchedFmt?.videoCodec ?: selectedVideoCodec} + ${matchedFmt?.audioCodec ?: selectedAudioCodec})$mergeNote$estText"
+                    },
                     style = MonoTextStyles.telemetry,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier

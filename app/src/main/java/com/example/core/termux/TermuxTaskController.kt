@@ -139,6 +139,21 @@ class TermuxTaskController(
         }
     }
 
+    suspend fun deleteVaultFile(vaultPath: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!vaultPath.startsWith(TermuxConstants.MEDIAX_TERMUX_VAULT_DIR)) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid Termux vault path."))
+        }
+        packageManager.installSupervisorScripts()
+        val res = connectionManager.executeAuthorizedCommand(
+            commandPath = supervisorPath,
+            arguments = arrayOf("delete-file", vaultPath),
+            background = true,
+            timeoutMs = 10_000L
+        )
+        if (res.isSuccess) Result.success(Unit)
+        else Result.failure(IllegalStateException(res.errorMessage ?: "Unable to remove vault file."))
+    }
+
     suspend fun pauseTask(taskId: String) {
         connectionManager.executeAuthorizedCommand(
             commandPath = supervisorPath,

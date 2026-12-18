@@ -174,7 +174,9 @@ class DownloadQueueManager(
                 container = task.selectedContainer,
                 resolutionLabel = task.selectedResolution,
                 connections = settings.connectionsPerDownload,
-                destinationDirPath = runtimeManager.downloadsDir.absolutePath
+                destinationDirPath = runtimeManager.downloadsDir.absolutePath,
+                category = task.category,
+                refererUrl = task.originalUrl.takeIf { it.startsWith("http") && it != task.mediaUrl }
             )
 
             val outcome = engine.download(request) { prog ->
@@ -324,7 +326,38 @@ class DownloadQueueManager(
         }
         runningJobs.remove(taskId)?.cancel()
         activeTaskSpeeds.remove(taskId)
+        if (task?.status == DownloadStatus.COMPLETED.name) {
+            deleteLocalFileIfOwned(task.filePath)
+        }
         downloadDao.deleteTask(taskId)
+    }
+
+    suspend fun deleteHistoryEntry(historyId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val entry = downloadDao.getHistoryById(historyId)
+            ?: return@withContext Result.failure(IllegalStateException("Library item not found."))
+        deleteLocalFileIfOwned(entry.filePath)
+        downloadDao.deleteHistory(historyId)
+        val linkedTask = downloadDao.getTaskById(entry.taskId)
+        if (linkedTask != null && linkedTask.status == DownloadStatus.COMPLETED.name) {
+            downloadDao.deleteTask(entry.taskId)
+        }
+        runtimeManager.appendRuntimeLog("Deleted from Library: ${entry.title}")
+        Result.success(Unit)
+    }
+
+    private suspend fun deleteLocalFileIfOwned(filePath: String?) {
+        if (filePath.isNullOrBlank()) return
+        if (filePath.startsWith(TermuxConstants.MEDIAX_TERMUX_VAULT_DIR)) {
+            runCatching { termuxTaskController?.deleteVaultFile(filePath) }
+            return
+        }
+        runCatching {
+            val f = File(filePath)
+            val downloadsCanonical = runtimeManager.downloadsDir.canonicalPath
+            if (f.exists() && f.canonicalPath.startsWith(downloadsCanonical)) {
+                f.deleteRecursively()
+            }
+        }
     }
 
     suspend fun retryTask(taskId: String, switchEngineId: String? = null) {

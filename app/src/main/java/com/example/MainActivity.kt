@@ -51,8 +51,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.local.entity.DownloadStatus
-import com.example.data.local.entity.MediaFormatEntity
-import com.example.domain.scanner.DiscoveredMediaBundle
 import com.example.ui.MediaXViewModel
 import com.example.ui.components.ResolutionSelectorSheet
 import com.example.ui.screens.DownloadsScreen
@@ -143,7 +141,7 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
     val termuxLogs by viewModel.termuxLogs.collectAsStateWithLifecycle()
     val packageInstallLogs by viewModel.packageInstallLogs.collectAsStateWithLifecycle()
     val isInstallingPackages by viewModel.isTermuxPackageInstalling.collectAsStateWithLifecycle()
-    val isWizardCompleted by viewModel.isTermuxWizardCompleted.collectAsStateWithLifecycle()
+    val shouldShowStartupWizard by viewModel.shouldShowStartupWizard.collectAsStateWithLifecycle()
     val allTasks by viewModel.allTasks.collectAsStateWithLifecycle()
     val history by viewModel.downloadHistory.collectAsStateWithLifecycle()
     val engines by viewModel.engines.collectAsStateWithLifecycle()
@@ -155,8 +153,8 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
     val terminalLines by viewModel.terminalLines.collectAsStateWithLifecycle()
     val terminalPath by viewModel.terminalPath.collectAsStateWithLifecycle()
     val logsDialog by viewModel.engineLogsDialog.collectAsStateWithLifecycle()
+    val activeResolutionBundle by viewModel.activeResolutionBundle.collectAsStateWithLifecycle()
 
-    var activeResolutionBundle by remember { mutableStateOf<DiscoveredMediaBundle?>(null) }
     var wizardPromptedOnce by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -165,8 +163,14 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
         }
     }
 
-    LaunchedEffect(isWizardCompleted) {
-        if (!isWizardCompleted && !wizardPromptedOnce) {
+    LaunchedEffect(Unit) {
+        viewModel.navigateToScannerEvents.collect {
+            navController.navigate(ScannerRoute) { launchSingleTop = true }
+        }
+    }
+
+    LaunchedEffect(shouldShowStartupWizard) {
+        if (shouldShowStartupWizard == true && !wizardPromptedOnce) {
             wizardPromptedOnce = true
             navController.navigate(TermuxWizardRoute) { launchSingleTop = true }
         }
@@ -281,17 +285,7 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                             navController.navigate(TerminalRoute) { launchSingleTop = true }
                         },
                         onRecentMediaClick = { item ->
-                            val fallbackFmt = MediaFormatEntity(
-                                formatId = "recent_${item.itemId}",
-                                mediaItemId = item.itemId,
-                                streamUrl = item.mediaUrl,
-                                resolutionLabel = item.availableResolutionsCsv.split(",").firstOrNull()?.ifBlank { "Best" } ?: "Best",
-                                container = item.primaryFormat,
-                                videoCodec = item.videoCodec,
-                                audioCodec = item.audioCodec,
-                                estimatedSizeBytes = item.estimatedSizeBytes
-                            )
-                            activeResolutionBundle = DiscoveredMediaBundle(item, listOf(fallbackFmt))
+                            viewModel.openResolutionForMediaItem(item)
                         }
                     )
                 }
@@ -303,8 +297,8 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         onFilterChange = viewModel::setScannerFilter,
                         onToggleSelectAll = viewModel::toggleSelectAllBatch,
                         onToggleItemBatch = viewModel::toggleBatchSelect,
-                        onOpenItemResolution = { bundle -> activeResolutionBundle = bundle },
-                        onQuickDownloadItem = { bundle -> activeResolutionBundle = bundle },
+                        onOpenItemResolution = { bundle -> viewModel.openResolutionBundle(bundle) },
+                        onQuickDownloadItem = { bundle -> viewModel.openResolutionBundle(bundle) },
                         onDownloadSelectedBatch = viewModel::downloadSelectedBatch,
                         onImportBatchUrls = viewModel::importBatchUrls,
                         onExportUrls = viewModel::exportSelectedListToClipboard
@@ -326,6 +320,7 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         onSaveTaskToGallery = viewModel::saveTaskToGallery,
                         onSaveHistoryToGallery = viewModel::saveHistoryToGallery,
                         onOpenHistoryEntry = viewModel::openHistoryEntry,
+                        onDeleteHistoryEntry = viewModel::deleteHistoryEntry,
                         onSaveAllToGallery = viewModel::saveAllInAppToGallery,
                         onPauseAll = viewModel::pauseAllDownloads,
                         onResumeAll = viewModel::resumeAllPaused
@@ -440,10 +435,10 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
             initialContainer = initialCont,
             isAdvancedMode = isAdvancedMode,
             availableEngineIds = engines.filter { it.isInstalled && it.isEnabled }.map { it.engineId },
-            onDismiss = { activeResolutionBundle = null },
+            onDismiss = { viewModel.dismissResolutionSheet() },
             onConfirmDownload = { config ->
                 viewModel.startConfiguredDownload(config)
-                activeResolutionBundle = null
+                viewModel.dismissResolutionSheet()
             }
         )
     }

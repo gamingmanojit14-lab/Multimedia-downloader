@@ -18,13 +18,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Queue
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,9 +37,11 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -70,12 +75,14 @@ fun DownloadsScreen(
     onSaveTaskToGallery: (String) -> Unit,
     onSaveHistoryToGallery: (String) -> Unit,
     onOpenHistoryEntry: (DownloadHistoryEntity) -> Unit,
+    onDeleteHistoryEntry: (String) -> Unit = {},
     onSaveAllToGallery: () -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit
 ) {
     val extColors = LocalMediaXColors.current
     var selectedTab by remember { mutableIntStateOf(0) }
+    var pendingDeleteHistoryEntry by remember { mutableStateOf<DownloadHistoryEntity?>(null) }
 
     val activeTasks = remember(allTasks) {
         allTasks.filter {
@@ -344,6 +351,17 @@ fun DownloadsScreen(
                                             IconButton(onClick = { onOpenHistoryEntry(entry) }) {
                                                 Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open ${entry.title}", modifier = Modifier.size(20.dp))
                                             }
+                                            IconButton(
+                                                onClick = { pendingDeleteHistoryEntry = entry },
+                                                modifier = Modifier.testTag("delete_history_${entry.historyId}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.DeleteOutline,
+                                                    contentDescription = "Delete ${entry.title} from Library",
+                                                    tint = extColors.error,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
                                         }
 
                                         FilledTonalButton(
@@ -369,6 +387,37 @@ fun DownloadsScreen(
                     }
                 }
             }
+        }
+
+        pendingDeleteHistoryEntry?.let { entry ->
+            AlertDialog(
+                onDismissRequest = { pendingDeleteHistoryEntry = null },
+                title = { Text("Delete from Library?") },
+                text = {
+                    Text("This removes \"${entry.title}\" from your MediaX Library and deletes the in-app downloaded file.")
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val targetId = entry.historyId
+                            pendingDeleteHistoryEntry = null
+                            onDeleteHistoryEntry(targetId)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = extColors.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier.testTag("confirm_delete_history_button")
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteHistoryEntry = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
     }
 }

@@ -63,9 +63,24 @@ class MediaXApplication : Application() {
             runCatching { MediaRecoveryWorker.schedule(this@MediaXApplication) }
             container.downloadQueueManager.recoverInterruptedTasks()
             val authorized = container.preferences.isTermuxAuthorized.first()
-            container.termuxConnectionManager.setUserAuthorized(authorized)
+            val wizardCompleted = container.preferences.isTermuxWizardCompleted.first()
+            val allEnginesInstalled = container.preferences.areAllEnginesInstalled.first()
+            val effectiveAuthorized = authorized || wizardCompleted || allEnginesInstalled
+            container.termuxConnectionManager.setUserAuthorized(effectiveAuthorized)
             if (container.runtimeManager.isRuntimePresent()) {
                 container.runtimeManager.runHealthCheck()
+                container.preferences.setRuntimeInitialized(true)
+            }
+            val localSnap = container.termuxConnectionManager.refreshLocalStatus()
+            if (effectiveAuthorized && localSnap.isTermuxInstalled && localSnap.hasRunCommandPermission) {
+                val healthSnap = container.termuxConnectionManager.checkRuntimeHealth()
+                if (healthSnap.tools.values.any { it.isHealthy }) {
+                    container.preferences.setTermuxWizardCompleted(true)
+                }
+                val coreIds = container.engineCoordinator.termuxAdapters.map { it.engineId }.filter { it != "lux" }
+                if (coreIds.isNotEmpty() && coreIds.all { healthSnap.tools[it]?.isHealthy == true }) {
+                    container.preferences.setAllEnginesInstalled(true)
+                }
             }
             container.engineCoordinator.syncEnginesToDatabase()
         }

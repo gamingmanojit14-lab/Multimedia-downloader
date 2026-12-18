@@ -25,6 +25,7 @@ class MediaXPreferences(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val TERMUX_AUTHORIZED = booleanPreferencesKey("termux_authorized")
         val TERMUX_WIZARD_COMPLETED = booleanPreferencesKey("termux_wizard_completed")
+        val ALL_ENGINES_INSTALLED = booleanPreferencesKey("all_engines_installed")
     }
 
     val isRuntimeInitialized: Flow<Boolean> = context.mediaXDataStore.data.map { prefs ->
@@ -48,6 +49,10 @@ class MediaXPreferences(private val context: Context) {
         prefs[Keys.TERMUX_WIZARD_COMPLETED] ?: false
     }
 
+    val areAllEnginesInstalled: Flow<Boolean> = context.mediaXDataStore.data.map { prefs ->
+        prefs[Keys.ALL_ENGINES_INSTALLED] ?: false
+    }
+
     suspend fun setRuntimeInitialized(initialized: Boolean) {
         context.mediaXDataStore.edit { it[Keys.RUNTIME_INITIALIZED] = initialized }
     }
@@ -66,5 +71,9 @@ class MediaXPreferences(private val context: Context) {
 
     suspend fun setTermuxWizardCompleted(completed: Boolean) {
         context.mediaXDataStore.edit { it[Keys.TERMUX_WIZARD_COMPLETED] = completed }
+    }
+
+    suspend fun setAllEnginesInstalled(installed: Boolean) {
+        context.mediaXDataStore.edit { it[Keys.ALL_ENGINES_INSTALLED] = installed }
     }
 }

@@ -92,12 +92,19 @@ class TermuxEngineAdapter(
                     )
                 }
             }
+            val sorted = variants.sortedByDescending { it.height ?: 0 }
+            val bestAudio = sorted.firstOrNull { it.isAudioOnly }?.streamUrl
+            val enriched = sorted.map { v ->
+                if (v.isVideoOnly && v.companionAudioUrl == null && bestAudio != null) {
+                    v.copy(companionAudioUrl = bestAudio)
+                } else v
+            }
             EngineInspectionResult(
                 title = title,
                 sourceDomain = domain,
                 thumbnailUrl = thumb,
                 durationSeconds = duration,
-                formats = variants.sortedByDescending { it.height ?: 0 }
+                formats = enriched
             )
         }
     }
@@ -120,10 +127,13 @@ class TermuxEngineAdapter(
         val startRes = when (engineId) {
             "yt-dlp" -> {
                 val height = Regex("""(\d{3,4})p""").find(request.resolutionLabel)?.groupValues?.getOrNull(1)
-                val fmtExpr = if (height != null) {
-                    "bestvideo[height=$height]+bestaudio/best[height=$height]"
-                } else {
-                    "bestvideo+bestaudio/best"
+                val fmtExpr = when {
+                    request.category == "AUDIO" || request.resolutionLabel.equals("Audio Only", ignoreCase = true) ->
+                        "bestaudio/best"
+                    height != null ->
+                        "bestvideo[height=$height]+bestaudio/bestvideo[height<=$height]+bestaudio/best[height=$height]/best[height<=$height]/best"
+                    else ->
+                        "bestvideo+bestaudio/best"
                 }
                 termuxTaskController.startYtDlpTask(
                     taskId = request.taskId,

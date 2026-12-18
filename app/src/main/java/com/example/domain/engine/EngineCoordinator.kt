@@ -107,11 +107,21 @@ class EngineCoordinator(
             "curl" to "Transfer"
         )
 
+        val hasFreshProbe = termuxSnap.tools.isNotEmpty()
         for (adapter in termuxAdapters) {
             val toolStatus = termuxSnap.tools[adapter.engineId]
-            val isInstalled = toolStatus?.isHealthy == true
-            val installState = toolStatus?.installState?.name ?: TermuxToolInstallState.NOT_INSTALLED.name
             val prev = existingMap[adapter.engineId]
+            val preserveCached = !hasFreshProbe &&
+                termuxSnap.isTermuxInstalled &&
+                termuxSnap.hasRunCommandPermission &&
+                prev?.isInstalled == true
+
+            val isInstalled = if (preserveCached) true else (toolStatus?.isHealthy == true)
+            val installState = when {
+                preserveCached -> prev!!.installState
+                toolStatus != null -> toolStatus.installState.name
+                else -> TermuxToolInstallState.NOT_INSTALLED.name
+            }
             entities.add(
                 DownloadEngineEntity(
                     engineId = adapter.engineId,
@@ -123,14 +133,15 @@ class EngineCoordinator(
                     isBuiltInNative = false,
                     isInstalled = isInstalled,
                     isEnabled = if (isInstalled) (prev?.isEnabled ?: true) else false,
-                    isHealthy = isInstalled,
+                    isHealthy = if (preserveCached) prev!!.isHealthy else isInstalled,
                     architecture = termuxArch,
                     storageBytes = 0L,
-                    currentVersion = toolStatus?.version ?: "Not Installed",
-                    statusNote = toolStatus?.note ?: if (termuxSnap.isTermuxInstalled) {
-                        "Not installed in Termux"
-                    } else {
-                        "Requires Termux connection"
+                    currentVersion = if (preserveCached) prev!!.currentVersion else (toolStatus?.version ?: "Not Installed"),
+                    statusNote = when {
+                        preserveCached -> prev!!.statusNote
+                        toolStatus != null -> toolStatus.note
+                        termuxSnap.isTermuxInstalled -> "Not installed in Termux"
+                        else -> "Requires Termux connection"
                     }
                 )
             )
@@ -138,13 +149,20 @@ class EngineCoordinator(
         engineDao.upsertAll(entities)
     }
 
-    suspend fun selectEngineForUrl(url: String, preferredEngineId: String = "auto"): DownloadEngine {
+    suspend fun selectEngineForUrl(
+        url: String,
+        preferredEngineId: String = "auto",
+        preferYtDlp: Boolean = false
+    ): DownloadEngine {
         if (preferredEngineId != "auto") {
             val explicit = allEngines.firstOrNull { it.engineId == preferredEngineId }
             if (explicit != null && explicit.isAvailable()) return explicit
         }
         val clean = url.substringBefore("?").lowercase()
         val ytDlp = termuxAdapters.firstOrNull { it.engineId == "yt-dlp" }
+        if (preferYtDlp && ytDlp != null && ytDlp.isAvailable()) {
+            return ytDlp
+        }
         if (clean.endsWith(".m3u8") || clean.endsWith(".mpd")) {
             return nativeHlsDashEngine
         }
@@ -153,13 +171,20 @@ class EngineCoordinator(
             return ytDlp
         }
         val aria2 = termuxAdapters.firstOrNull { it.engineId == "aria2" }
-        if (aria2 != null && aria2.isAvailable()) return aria2
+        if (aria2 != null && aria2.isAvailable() && !isImageFile(clean)) return aria2
         return nativeHttpEngine
     }
 
     private fun isDirectBinaryFile(cleanUrl: String): Boolean {
-        return listOf(".mp4", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".flac", ".wav", ".jpg", ".png", ".webp")
-            .any { cleanUrl.endsWith(it) }
+        return listOf(
+            ".mp4", ".webm", ".mkv", ".mov", ".m4v",
+            ".mp3", ".m4a", ".flac", ".wav", ".opus", ".ogg",
+            ".jpg", ".jpeg", ".png", ".webp", ".gif"
+        ).any { cleanUrl.endsWith(it) }
+    }
+
+    private fun isImageFile(cleanUrl: String): Boolean {
+        return listOf(".jpg", ".jpeg", ".png", ".webp", ".gif").any { cleanUrl.endsWith(it) }
     }
 
     fun getEngineById(engineId: String): DownloadEngine {

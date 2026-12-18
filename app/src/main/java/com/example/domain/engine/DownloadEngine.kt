@@ -23,7 +23,9 @@ data class DownloadRequest(
     val container: String,
     val resolutionLabel: String,
     val connections: Int = 4,
-    val destinationDirPath: String
+    val destinationDirPath: String,
+    val category: String = "VIDEO",
+    val refererUrl: String? = null
 )
 
 data class EngineProgress(

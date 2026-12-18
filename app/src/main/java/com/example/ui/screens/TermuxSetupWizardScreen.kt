@@ -342,14 +342,19 @@ fun TermuxSetupWizardScreen(
                 // Step 8: Install Packages in Termux
                 item {
                     val readyTools = snapshot.tools.values.count { it.isHealthy }
+                    val allPackagesReady = packageSpecs.isNotEmpty() && readyTools >= packageSpecs.size
                     WizardStepCard(
                         stepLabel = "Step 8 • Install Media Packages in Termux",
-                        title = "Install yt-dlp, FFmpeg, aria2 & Tools",
+                        title = if (allPackagesReady) "All Termux Media Engines Ready" else "Install yt-dlp, FFmpeg, aria2 & Tools",
                         isComplete = readyTools > 0,
-                        statusPill = "$readyTools / ${packageSpecs.size} READY"
+                        statusPill = if (allPackagesReady) "ALL INSTALLED" else "$readyTools / ${packageSpecs.size} READY"
                     ) {
                         Text(
-                            text = "Packages are installed inside Termux's environment (never inside MediaX's private sandbox). Existing healthy executables are skipped automatically.",
+                            text = if (allPackagesReady) {
+                                "All required packages are already installed and verified inside Termux. Future app launches will skip this setup wizard automatically."
+                            } else {
+                                "Packages are installed inside Termux's environment (never inside MediaX's private sandbox). Existing healthy executables are skipped automatically."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

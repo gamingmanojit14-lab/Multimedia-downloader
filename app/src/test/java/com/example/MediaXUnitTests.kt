@@ -143,6 +143,37 @@ class MediaXUnitTests {
     }
 
     @Test
+    fun `resolution selector handles IMAGE Original and AUDIO Only cleanly`() {
+        val imageFormats = listOf(
+            MediaFormatEntity(
+                formatId = "img-1",
+                mediaItemId = "m-img",
+                streamUrl = "https://cdn.example.com/photo.jpg",
+                resolutionLabel = "Original",
+                container = "JPG"
+            )
+        )
+        val imgRes = ResolutionSelectorLogic.resolveSelection("Original", imageFormats, StreamMode.VIDEO_AUDIO)
+        assertTrue(imgRes.isAvailable)
+        assertEquals("img-1", imgRes.exactMatch?.formatId)
+
+        val audioFormats = listOf(
+            MediaFormatEntity(
+                formatId = "aud-1",
+                mediaItemId = "m-aud",
+                streamUrl = "https://cdn.example.com/song.mp3",
+                resolutionLabel = "Audio Only",
+                container = "MP3",
+                audioCodec = "MP3",
+                isAudioOnly = true
+            )
+        )
+        val audRes = ResolutionSelectorLogic.resolveSelection("Audio Only", audioFormats, StreamMode.AUDIO_ONLY)
+        assertTrue(audRes.isAvailable)
+        assertEquals("aud-1", audRes.exactMatch?.formatId)
+    }
+
+    @Test
     fun `termux constants match official RUN_COMMAND API`() {
         assertEquals("com.termux", TermuxConstants.TERMUX_PACKAGE_NAME)
         assertEquals("com.termux.permission.RUN_COMMAND", TermuxConstants.PERMISSION_RUN_COMMAND)
