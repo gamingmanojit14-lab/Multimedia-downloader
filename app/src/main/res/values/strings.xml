@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MediaX</string>
+    <string name="notification_channel_downloads_name">MediaX Downloads</string>
+    <string name="notification_channel_downloads_desc">Active media downloads, adaptive stream merges, and completion alerts</string>
+    <string name="mode_simple">Simple</string>
+    <string name="mode_advanced">Advanced</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_scanner">Scanner</string>
+    <string name="nav_downloads">Downloads</string>
+    <string name="nav_engines">Engines</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_scan_webpage">Scan Webpage</string>
+    <string name="action_quick_download">Quick Download</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_start_download">Start Download</string>
+    <string name="hint_paste_url">Paste video, playlist, or webpage URL…</string>
+</resources>

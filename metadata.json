@@ -1,0 +1,6 @@
+{
+  "name": "MediaX",
+  "description": "Universal Android media downloader with embedded Linux runtime, webpage media scanner, custom resolution selection, and multi-engine download queue.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
