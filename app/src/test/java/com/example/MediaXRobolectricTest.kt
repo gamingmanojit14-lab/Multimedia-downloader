@@ -1,20 +1,37 @@
 package com.example
 
 import android.content.Context
+import android.os.Build
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.runtime.EmbeddedRuntimeManager
+import com.example.core.termux.TermuxConnectionManager
+import com.example.core.termux.TermuxConnectionState
+import com.example.core.termux.TermuxConstants
+import com.example.core.termux.TermuxEnvironmentSnapshot
+import com.example.core.termux.TermuxPackageManager
 import com.example.data.local.MediaXDatabase
+import com.example.data.local.entity.DownloadEngineEntity
+import com.example.data.local.entity.DownloadHistoryEntity
+import com.example.data.local.entity.DownloadStatus
 import com.example.data.local.entity.DownloadTaskEntity
+import com.example.ui.components.DownloadTaskCard
+import com.example.ui.components.EngineStatusCard
 import com.example.ui.components.UrlInputCard
+import com.example.ui.screens.TermuxSetupWizardScreen
 import com.example.ui.theme.MediaXTheme
 import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -48,15 +65,15 @@ class MediaXRobolectricTest {
     }
 
     @Test
-    fun `embedded runtime initializes required directory hierarchy`() = runTest {
+    fun `embedded runtime initializes lightweight local workspace hierarchy`() = runTest {
         val manager = EmbeddedRuntimeManager(context)
         val finalState = manager.initializeRuntime().last()
 
-        assertTrue("Runtime should initialize cleanly", finalState.isInitialized)
-        assertTrue(manager.runtimeDir.exists())
-        assertTrue(manager.binDir.exists())
-        assertTrue(manager.enginesDir.exists())
+        assertTrue("Workspace should initialize cleanly", finalState.isInitialized)
+        assertTrue(manager.rootDir.exists())
         assertTrue(manager.downloadsDir.exists())
+        assertTrue(manager.tempDir.exists())
+        assertTrue(manager.cacheDir.exists())
         assertTrue(manager.logsDir.exists())
         assertTrue(manager.configDir.exists())
 
@@ -95,6 +112,73 @@ class MediaXRobolectricTest {
     }
 
     @Test
+    fun `engine dao persists backendType and installState`() = runTest {
+        val engineDao = db.engineDao()
+        engineDao.upsertAll(
+            listOf(
+                DownloadEngineEntity(
+                    engineId = "yt-dlp",
+                    displayName = "yt-dlp",
+                    description = "Video extractor",
+                    category = "Extractor",
+                    backendType = "TERMUX",
+                    installState = "INSTALLED_IN_TERMUX",
+                    isBuiltInNative = false,
+                    isInstalled = true,
+                    isEnabled = true,
+                    isHealthy = true,
+                    architecture = "aarch64",
+                    storageBytes = 0L,
+                    currentVersion = "2025.01"
+                )
+            )
+        )
+
+        val all = engineDao.getAllEngines()
+        assertEquals(1, all.size)
+        assertEquals("TERMUX", all.first().backendType)
+        assertEquals("INSTALLED_IN_TERMUX", all.first().installState)
+    }
+
+    @Test
+    fun `termux connection manager builds official RUN_COMMAND intent with required extras`() {
+        val cm = TermuxConnectionManager(context)
+        val intent = cm.buildRunCommandIntent(
+            requestId = "req-123",
+            commandPath = TermuxConstants.BASH_PATH,
+            arguments = arrayOf("-lc", "echo ok"),
+            workdir = TermuxConstants.TERMUX_HOME_DIR_PATH,
+            background = true
+        )
+
+        assertEquals(TermuxConstants.RunCommandService.ACTION_RUN_COMMAND, intent.action)
+        assertEquals(TermuxConstants.TERMUX_PACKAGE_NAME, intent.component?.packageName)
+        assertEquals(TermuxConstants.RunCommandService.SERVICE_NAME, intent.component?.className)
+        assertEquals(TermuxConstants.BASH_PATH, intent.getStringExtra(TermuxConstants.RunCommandService.EXTRA_COMMAND_PATH))
+        assertEquals(listOf("-lc", "echo ok"), intent.getStringArrayExtra(TermuxConstants.RunCommandService.EXTRA_ARGUMENTS)?.toList())
+        assertEquals(TermuxConstants.TERMUX_HOME_DIR_PATH, intent.getStringExtra(TermuxConstants.RunCommandService.EXTRA_WORKDIR))
+        assertTrue(intent.getBooleanExtra(TermuxConstants.RunCommandService.EXTRA_BACKGROUND, false))
+        val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(TermuxConstants.RunCommandService.EXTRA_PENDING_INTENT, android.app.PendingIntent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(TermuxConstants.RunCommandService.EXTRA_PENDING_INTENT)
+        }
+        assertNotNull(pi)
+    }
+
+    @Test
+    fun `termux connection manager detects missing package cleanly and supports disconnect`() {
+        val cm = TermuxConnectionManager(context)
+        val snap = cm.refreshLocalStatus()
+        assertFalse(snap.isTermuxInstalled)
+        assertEquals(TermuxConnectionState.NOT_INSTALLED, snap.connectionState)
+
+        cm.disconnect()
+        assertEquals(TermuxConnectionState.DISCONNECTED, cm.snapshot.value.connectionState)
+    }
+
+    @Test
     fun `url input card renders interactive controls`() {
         composeRule.setContent {
             MediaXTheme {
@@ -112,5 +196,174 @@ class MediaXRobolectricTest {
         composeRule.onNodeWithTag("url_input_field").assertIsDisplayed()
         composeRule.onNodeWithTag("scan_webpage_button").assertIsDisplayed()
         composeRule.onNodeWithTag("quick_download_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun `engine status card renders TERMUX BACKEND and NATIVE KOTLIN badges accurately`() {
+        val nativeEngine = DownloadEngineEntity(
+            engineId = "mediax-http",
+            displayName = "MediaX Native HTTP",
+            description = "Built-in Kotlin downloader",
+            category = "HTTP",
+            backendType = "NATIVE_KOTLIN",
+            installState = "NATIVE_READY",
+            isBuiltInNative = true,
+            isInstalled = true,
+            isEnabled = true,
+            isHealthy = true,
+            architecture = "arm64-v8a",
+            storageBytes = 0L,
+            currentVersion = "2.4.0"
+        )
+        val termuxEngine = DownloadEngineEntity(
+            engineId = "yt-dlp",
+            displayName = "yt-dlp",
+            description = "Termux video extractor",
+            category = "Extractor",
+            backendType = "TERMUX",
+            installState = "INSTALLED_IN_TERMUX",
+            isBuiltInNative = false,
+            isInstalled = true,
+            isEnabled = true,
+            isHealthy = true,
+            architecture = "aarch64",
+            storageBytes = 0L,
+            currentVersion = "2025.01"
+        )
+
+        composeRule.setContent {
+            MediaXTheme {
+                androidx.compose.foundation.layout.Column {
+                    EngineStatusCard(
+                        engine = nativeEngine,
+                        onToggleEnabled = {},
+                        onTestEngine = {},
+                        onUpdateEngine = {},
+                        onViewLogs = {}
+                    )
+                    EngineStatusCard(
+                        engine = termuxEngine,
+                        onToggleEnabled = {},
+                        onTestEngine = {},
+                        onUpdateEngine = {},
+                        onViewLogs = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("NATIVE KOTLIN").assertIsDisplayed()
+        composeRule.onNodeWithText("Native Ready").assertIsDisplayed()
+        composeRule.onNodeWithText("TERMUX BACKEND").assertIsDisplayed()
+        composeRule.onNodeWithText("Installed in Termux").assertIsDisplayed()
+    }
+
+    @Test
+    fun `termux setup wizard displays copyable setup command and action controls`() {
+        val cm = TermuxConnectionManager(context)
+        val pm = TermuxPackageManager(cm)
+        val setupCmd = pm.buildCopyableSetupCommand()
+        assertTrue(setupCmd.contains("allow-external-apps=true"))
+        assertTrue(setupCmd.contains("termux-setup-storage"))
+        assertTrue(setupCmd.contains("Download/MediaX"))
+
+        val snap = TermuxEnvironmentSnapshot(
+            isTermuxInstalled = true,
+            termuxVersionName = "0.118.1",
+            hasRunCommandPermission = false
+        )
+
+        composeRule.setContent {
+            MediaXTheme {
+                TermuxSetupWizardScreen(
+                    snapshot = snap,
+                    setupCommand = setupCmd,
+                    packageSpecs = pm.coreSystemPackages,
+                    installLogs = emptyList(),
+                    isInstalling = false,
+                    onBackOrSkip = {},
+                    onFinishWizard = {},
+                    onRecheckLocal = {},
+                    onOpenMediaXAppInfo = {},
+                    onOpenTermux = {},
+                    onCopySetupCommand = {},
+                    onVerifySetup = {},
+                    onInstallAllPackages = {},
+                    onInstallSelectedPackages = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("wizard_list").performScrollToNode(hasTestTag("wizard_open_app_info"))
+        composeRule.onNodeWithTag("wizard_open_app_info").assertIsDisplayed()
+        composeRule.onNodeWithTag("wizard_list").performScrollToNode(hasTestTag("wizard_setup_command_box"))
+        composeRule.onNodeWithTag("wizard_setup_command_box").assertIsDisplayed()
+        composeRule.onNodeWithTag("wizard_list").performScrollToNode(hasTestTag("wizard_copy_command"))
+        composeRule.onNodeWithTag("wizard_copy_command").assertIsDisplayed()
+    }
+
+    @Test
+    fun `completed download stays in app first and invokes save to gallery on click`() = runTest {
+        val dao = db.downloadDao()
+        val task = DownloadTaskEntity(
+            taskId = "t-gallery-1",
+            originalUrl = "https://example.com/photo",
+            mediaUrl = "https://cdn.example.com/photo.jpg",
+            normalizedMediaUrl = "https://cdn.example.com/photo.jpg",
+            title = "Holiday Photo",
+            sourceDomain = "example.com",
+            category = "IMAGE",
+            selectedResolution = "Original",
+            selectedFormat = "JPG",
+            selectedContainer = "JPG",
+            engineId = "mediax-http",
+            status = DownloadStatus.COMPLETED.name,
+            progress = 1f,
+            downloadedBytes = 2048L,
+            totalBytes = 2048L,
+            filePath = "/data/user/0/com.example/files/MediaX/downloads/photo.jpg",
+            mediaStoreUri = null
+        )
+        dao.upsertTask(task)
+        dao.insertHistory(
+            DownloadHistoryEntity(
+                historyId = "h-gallery-1",
+                taskId = task.taskId,
+                title = task.title,
+                originalUrl = task.originalUrl,
+                filePath = task.filePath!!,
+                mediaStoreUri = null,
+                resolution = task.selectedResolution,
+                format = task.selectedContainer,
+                totalBytes = task.totalBytes,
+                engineId = task.engineId
+            )
+        )
+
+        var saveClicked = false
+        composeRule.setContent {
+            MediaXTheme {
+                DownloadTaskCard(
+                    task = task,
+                    onPause = {},
+                    onResume = {},
+                    onCancel = {},
+                    onRetry = {},
+                    onSwitchEngine = {},
+                    onOpenFile = {},
+                    onSaveToGallery = { saveClicked = true }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("In App").assertIsDisplayed()
+        composeRule.onNodeWithText("Save to Gallery").assertIsDisplayed()
+        composeRule.onNodeWithTag("save_to_gallery_t-gallery-1").performClick()
+        assertTrue(saveClicked)
+
+        dao.updateTaskMediaStoreUri("t-gallery-1", "content://media/external/images/media/42")
+        dao.updateHistoryMediaStoreUriByTaskId("t-gallery-1", "content://media/external/images/media/42")
+        assertEquals("content://media/external/images/media/42", dao.getTaskById("t-gallery-1")?.mediaStoreUri)
+        assertEquals("content://media/external/images/media/42", dao.getHistoryById("h-gallery-1")?.mediaStoreUri)
     }
 }

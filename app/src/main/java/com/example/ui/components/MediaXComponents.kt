@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -525,6 +526,7 @@ fun DownloadTaskCard(
     onRetry: () -> Unit,
     onSwitchEngine: () -> Unit,
     onOpenFile: (() -> Unit)? = null,
+    onSaveToGallery: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val extColors = LocalMediaXColors.current
@@ -597,6 +599,14 @@ fun DownloadTaskCard(
                             bg = MaterialTheme.colorScheme.secondaryContainer,
                             fg = MaterialTheme.colorScheme.onSecondaryContainer
                         )
+                        if (status == DownloadStatus.COMPLETED) {
+                            val inGallery = !task.mediaStoreUri.isNullOrBlank()
+                            StatusPill(
+                                text = if (inGallery) "In Gallery" else "In App",
+                                bg = if (inGallery) extColors.healthy.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                fg = if (inGallery) extColors.healthy else MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             }
@@ -668,7 +678,8 @@ fun DownloadTaskCard(
 
                 Text(
                     text = if (status == DownloadStatus.COMPLETED) {
-                        "$totalStr • Saved"
+                        val storageState = if (task.mediaStoreUri.isNullOrBlank()) "Stored in app" else "Saved to Gallery"
+                        "$totalStr • $storageState"
                     } else {
                         "$downloadedStr / $totalStr • $pct% • $speedStr$etaStr"
                     },
@@ -720,6 +731,31 @@ fun DownloadTaskCard(
                 }
             }
 
+            if (status == DownloadStatus.COMPLETED && onSaveToGallery != null) {
+                val alreadyInGallery = !task.mediaStoreUri.isNullOrBlank()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onSaveToGallery,
+                        enabled = !alreadyInGallery,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("save_to_gallery_${task.taskId}")
+                    ) {
+                        Icon(
+                            imageVector = if (alreadyInGallery) Icons.Rounded.CheckCircle else Icons.Rounded.PhotoLibrary,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (alreadyInGallery) "Saved to Gallery" else "Save to Gallery")
+                    }
+                }
+            }
+
             // Calm tinted error banner with suggested fix
             AnimatedVisibility(visible = status == DownloadStatus.FAILED && !task.errorMessage.isNullOrBlank()) {
                 Surface(
@@ -766,10 +802,36 @@ fun EngineStatusCard(
     onTestEngine: () -> Unit,
     onUpdateEngine: () -> Unit,
     onViewLogs: () -> Unit,
+    onInstallEngine: (() -> Unit)? = null,
+    onRepairEngine: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val extColors = LocalMediaXColors.current
     var menuExpanded by remember { mutableStateOf(false) }
+
+    val stateLabel = when {
+        engine.isBuiltInNative -> "Native Ready"
+        engine.installState == "INSTALLED_IN_TERMUX" -> "Installed in Termux"
+        engine.installState == "CHECKING" -> "Checking"
+        engine.installState == "INSTALLING" -> "Installing"
+        engine.installState == "UPDATE_AVAILABLE" -> "Update Available"
+        engine.installState == "ERROR" -> "Error"
+        engine.installState == "UNSUPPORTED_ARCH" -> "Unsupported Arch"
+        else -> "Not Installed"
+    }
+
+    val stateColor = when {
+        engine.isBuiltInNative || engine.installState == "INSTALLED_IN_TERMUX" -> extColors.healthy
+        engine.installState in setOf("CHECKING", "INSTALLING", "UPDATE_AVAILABLE") -> extColors.warning
+        engine.installState in setOf("ERROR", "UNSUPPORTED_ARCH") -> extColors.error
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val backendLabel = if (engine.isBuiltInNative || engine.backendType == "NATIVE_KOTLIN") {
+        "NATIVE KOTLIN"
+    } else {
+        "TERMUX BACKEND"
+    }
 
     Surface(
         modifier = modifier
@@ -785,7 +847,6 @@ fun EngineStatusCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Monogram badge
                 Box(
                     modifier = Modifier
                         .size(42.dp)
@@ -812,17 +873,12 @@ fun EngineStatusCard(
                             style = MaterialTheme.typography.titleMedium,
                             color = if (engine.isInstalled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        !engine.isInstalled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                        engine.isHealthy -> extColors.healthy
-                                        else -> extColors.warning
-                                    }
-                                )
+                        StatusPill(
+                            text = backendLabel,
+                            bg = if (engine.isBuiltInNative) MaterialTheme.colorScheme.secondaryContainer
+                            else MaterialTheme.colorScheme.primaryContainer,
+                            fg = if (engine.isBuiltInNative) MaterialTheme.colorScheme.onSecondaryContainer
+                            else MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     }
                     Text(
@@ -846,24 +902,28 @@ fun EngineStatusCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     StatusPill(
-                        text = if (engine.isInstalled) "v${engine.currentVersion}" else "Not Installed",
-                        bg = if (engine.isInstalled) extColors.healthy.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerHigh,
-                        fg = if (engine.isInstalled) extColors.healthy else MaterialTheme.colorScheme.onSurfaceVariant
+                        text = stateLabel,
+                        bg = stateColor.copy(alpha = 0.14f),
+                        fg = stateColor
                     )
+                    if (engine.isInstalled && engine.currentVersion.isNotBlank() && engine.currentVersion != "Not Installed") {
+                        StatusPill(
+                            text = engine.currentVersion.take(18),
+                            bg = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            fg = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     StatusPill(
                         text = engine.architecture,
                         bg = MaterialTheme.colorScheme.surfaceContainerHigh,
                         fg = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (engine.storageBytes > 0L) {
-                        StatusPill(
-                            text = formatByteCount(engine.storageBytes),
-                            bg = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            fg = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                 }
 
                 Box {
@@ -871,6 +931,15 @@ fun EngineStatusCard(
                         Icon(Icons.Rounded.MoreVert, contentDescription = "Engine options", modifier = Modifier.size(20.dp))
                     }
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        if (!engine.isBuiltInNative && !engine.isInstalled && onInstallEngine != null) {
+                            DropdownMenuItem(
+                                text = { Text("Install in Termux") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onInstallEngine()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Test Engine") },
                             onClick = {
@@ -878,13 +947,24 @@ fun EngineStatusCard(
                                 onTestEngine()
                             }
                         )
-                        DropdownMenuItem(
-                            text = { Text("Check Update") },
-                            onClick = {
-                                menuExpanded = false
-                                onUpdateEngine()
+                        if (!engine.isBuiltInNative) {
+                            DropdownMenuItem(
+                                text = { Text("Update in Termux") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onUpdateEngine()
+                                }
+                            )
+                            if (onRepairEngine != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Repair Environment") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onRepairEngine()
+                                    }
+                                )
                             }
-                        )
+                        }
                         DropdownMenuItem(
                             text = { Text("View Logs") },
                             onClick = {

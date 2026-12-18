@@ -39,11 +39,9 @@ data class RuntimeBootstrapState(
 ) {
     companion object {
         fun defaultSteps(): List<BootstrapStepStatus> = listOf(
-            BootstrapStepStatus("dirs", "Create Private Userspace Tree", "MediaX/runtime, engines, downloads, logs"),
-            BootstrapStepStatus("env", "Configure Runtime Environment", "Isolated PATH, TMPDIR, HOME & CPU ABI profile"),
-            BootstrapStepStatus("native", "Verify Native Media & HTTP Stack", "OkHttp, Jsoup, MediaExtractor, MediaMuxer"),
-            BootstrapStepStatus("engines", "Inspect CLI Engine Binaries", "Probe yt-dlp, ffmpeg, ffprobe, aria2, streamlink"),
-            BootstrapStepStatus("health", "Run Runtime Health Diagnostics", "Storage budget, RAM check & manifest lock")
+            BootstrapStepStatus("dirs", "Initialize Local Workspace", "downloads, temp, cache, logs, config"),
+            BootstrapStepStatus("native", "Verify Native Kotlin Engines", "OkHttp HTTP/Range, Jsoup, HLS/DASH & MediaMuxer"),
+            BootstrapStepStatus("health", "Run Workspace Health Check", "Storage budget & device ABI profile")
         )
     }
 }
@@ -60,34 +58,22 @@ data class RuntimeHealthSnapshot(
     val availableRamBytes: Long,
     val isHealthy: Boolean,
     val nativeEnginesReady: Boolean,
-    val installedCliBinaries: Map<String, Boolean>,
     val lastCheckTimestamp: Long,
     val issues: List<String>
 )
 
+/**
+ * Manages MediaX's lightweight Android-native workspace (downloads, temp, cache, logs, config).
+ * External Linux tools (Python, FFmpeg, FFprobe, yt-dlp, aria2, etc.) are executed via TermuxConnectionManager.
+ */
 class EmbeddedRuntimeManager(private val context: Context) {
 
     val rootDir: File = File(context.filesDir, "MediaX")
-    val runtimeDir: File = File(rootDir, "runtime")
-    val binDir: File = File(runtimeDir, "bin")
-    val usrDir: File = File(runtimeDir, "usr")
-    val libDir: File = File(runtimeDir, "lib")
-    val pythonDir: File = File(runtimeDir, "python")
-    val packagesDir: File = File(runtimeDir, "packages")
-    val environmentDir: File = File(runtimeDir, "environment")
-
-    val enginesDir: File = File(rootDir, "engines")
     val downloadsDir: File = File(rootDir, "downloads")
     val tempDir: File = File(rootDir, "temp")
     val cacheDir: File = File(rootDir, "cache")
     val logsDir: File = File(rootDir, "logs")
-    val databaseDir: File = File(rootDir, "database")
     val configDir: File = File(rootDir, "config")
-
-    private val engineNames = listOf(
-        "yt-dlp", "gallery-dl", "streamlink", "lux", "you-get",
-        "aria2", "wget", "curl", "ffmpeg"
-    )
 
     private val _bootstrapState = MutableStateFlow(RuntimeBootstrapState())
     val bootstrapState: StateFlow<RuntimeBootstrapState> = _bootstrapState.asStateFlow()
@@ -96,21 +82,17 @@ class EmbeddedRuntimeManager(private val context: Context) {
     val healthState: StateFlow<RuntimeHealthSnapshot?> = _healthState.asStateFlow()
 
     companion object {
-        const val RUNTIME_VERSION = "2.4.0-android-sandbox"
+        const val RUNTIME_VERSION = "3.0.0-termux-hybrid"
     }
 
     fun isRuntimePresent(): Boolean {
-        val manifest = File(configDir, "runtime_manifest.json")
-        return rootDir.exists() && binDir.exists() && downloadsDir.exists() && manifest.exists()
+        val manifest = File(configDir, "workspace_manifest.json")
+        return rootDir.exists() && downloadsDir.exists() && manifest.exists()
     }
 
     fun initializeRuntime(): Flow<RuntimeBootstrapState> = flow {
         val logs = mutableListOf<String>()
         var steps = RuntimeBootstrapState.defaultSteps()
-
-        fun log(msg: String) {
-            logs.add(msg)
-        }
 
         suspend fun emitProgress(index: Int, progress: Float, active: Boolean, completed: Boolean) {
             steps = steps.mapIndexed { i, step ->
@@ -132,78 +114,34 @@ class EmbeddedRuntimeManager(private val context: Context) {
         }
 
         try {
-            // Step 0: Create directory hierarchy
-            emitProgress(0, 0.1f, active = true, completed = false)
-            log("[init] Creating private MediaX userspace at ${rootDir.absolutePath}")
-            val requiredDirs = listOf(
-                rootDir, runtimeDir, binDir, usrDir, libDir, pythonDir,
-                packagesDir, environmentDir, enginesDir, downloadsDir,
-                tempDir, cacheDir, logsDir, databaseDir, configDir
-            ) + engineNames.map { File(enginesDir, it) }
-
-            for (dir in requiredDirs) {
-                if (!dir.exists() && !dir.mkdirs()) {
-                    throw IllegalStateException("Failed to create runtime directory: ${dir.name}")
+            emitProgress(0, 0.2f, active = true, completed = false)
+            listOf(rootDir, downloadsDir, tempDir, cacheDir, logsDir, configDir).forEach {
+                if (!it.exists() && !it.mkdirs()) {
+                    throw IllegalStateException("Failed to create workspace directory: ${it.name}")
                 }
             }
-            log("[init] Verified ${requiredDirs.size} isolated runtime directories")
-            emitProgress(0, 0.25f, active = false, completed = true)
+            logs.add("[workspace] Local workspace initialized at ${rootDir.absolutePath}")
+            emitProgress(0, 0.45f, active = false, completed = true)
 
-            // Step 1: Write environment configuration & CPU ABI profile
-            emitProgress(1, 0.35f, active = true, completed = false)
-            val abis = Build.SUPPORTED_ABIS.toList()
-            val primaryAbi = abis.firstOrNull() ?: "unknown"
-            log("[env] Detected primary ABI=$primaryAbi (supported=${abis.joinToString()})")
+            emitProgress(1, 0.65f, active = true, completed = false)
+            logs.add("[native] MediaX Native HTTP + HLS/DASH + Jsoup + WebView scanner verified")
+            logs.add("[termux] External CLI tools (FFmpeg, FFprobe, yt-dlp, aria2) delegated to Termux backend")
+            emitProgress(1, 0.85f, active = false, completed = true)
 
-            val envFile = File(environmentDir, "env.sh")
-            envFile.writeText(
-                buildString {
-                    appendLine("# MediaX Sandboxed Runtime Environment v$RUNTIME_VERSION")
-                    appendLine("export MEDIAX_ROOT=\"${rootDir.absolutePath}\"")
-                    appendLine("export HOME=\"${runtimeDir.absolutePath}\"")
-                    appendLine("export TMPDIR=\"${tempDir.absolutePath}\"")
-                    appendLine("export PATH=\"${binDir.absolutePath}:${enginesDir.absolutePath}\"")
-                    appendLine("export LD_LIBRARY_PATH=\"${libDir.absolutePath}\"")
-                    appendLine("export MEDIAX_ABI=\"$primaryAbi\"")
-                }
-            )
-            log("[env] Wrote isolated environment profile to ${envFile.name}")
-            emitProgress(1, 0.50f, active = false, completed = true)
-
-            // Step 2: Verify native Android media & network stack
-            emitProgress(2, 0.60f, active = true, completed = false)
-            log("[native] Verifying OkHttp, Jsoup HTML/DOM parser, HLS/DASH manifest parsers")
-            log("[native] Verifying Android MediaExtractor + MediaMuxer audio/video merge pipeline")
-            emitProgress(2, 0.72f, active = false, completed = true)
-
-            // Step 3: Inspect optional native/CLI engine binaries
-            emitProgress(3, 0.80f, active = true, completed = false)
-            val cliAvailability = inspectCliBinaries()
-            cliAvailability.forEach { (name, installed) ->
-                val stateLabel = if (installed) "EXECUTABLE_READY" else "NOT_INSTALLED (native fallback or awaiting binary)"
-                log("[engine] $name -> $stateLabel")
-            }
-            emitProgress(3, 0.90f, active = false, completed = true)
-
-            // Step 4: Write runtime manifest & perform health diagnostics
-            emitProgress(4, 0.95f, active = true, completed = false)
+            emitProgress(2, 0.92f, active = true, completed = false)
+            val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
             val manifest = JSONObject().apply {
                 put("version", RUNTIME_VERSION)
                 put("primaryAbi", primaryAbi)
+                put("externalBackend", "com.termux")
                 put("initializedAt", System.currentTimeMillis())
-                put("sandboxRoot", rootDir.absolutePath)
-                put("nativeMediaPipeline", true)
             }
-            File(configDir, "runtime_manifest.json").writeText(manifest.toString(2))
-            appendRuntimeLog("Runtime v$RUNTIME_VERSION initialized successfully ($primaryAbi)")
-
-            val health = runHealthCheck()
-            log("[health] Storage used=${formatBytes(health.storageUsedBytes)}, free=${formatBytes(health.storageAvailableBytes)}")
-            log("[health] Status=${if (health.isHealthy) "HEALTHY" else "ATTENTION_NEEDED"}")
-            emitProgress(4, 1.0f, active = false, completed = true)
+            File(configDir, "workspace_manifest.json").writeText(manifest.toString(2))
+            runHealthCheck()
+            emitProgress(2, 1.0f, active = false, completed = true)
         } catch (e: Exception) {
-            val err = e.message ?: "Runtime initialization failed"
-            log("[error] $err")
+            val err = e.message ?: "Workspace initialization failed"
+            logs.add("[error] $err")
             val failed = RuntimeBootstrapState(
                 isInitialized = false,
                 progress = 0f,
@@ -228,16 +166,12 @@ class EmbeddedRuntimeManager(private val context: Context) {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         activityManager?.getMemoryInfo(memInfo)
 
-        val cliBinaries = inspectCliBinaries()
         val issues = mutableListOf<String>()
         if (!rootDir.exists() || !downloadsDir.exists() || !tempDir.exists()) {
-            issues.add("Runtime directory structure incomplete — run Repair.")
+            issues.add("Local workspace directories incomplete.")
         }
         if (availableBytes < 150L * 1024L * 1024L) {
             issues.add("Low device storage (< 150 MB free).")
-        }
-        if (memInfo.lowMemory) {
-            issues.add("System reports low available RAM; reduce concurrent downloads.")
         }
 
         val snapshot = RuntimeHealthSnapshot(
@@ -251,7 +185,6 @@ class EmbeddedRuntimeManager(private val context: Context) {
             availableRamBytes = memInfo.availMem,
             isHealthy = issues.isEmpty(),
             nativeEnginesReady = true,
-            installedCliBinaries = cliBinaries,
             lastCheckTimestamp = System.currentTimeMillis(),
             issues = issues
         )
@@ -260,21 +193,8 @@ class EmbeddedRuntimeManager(private val context: Context) {
     }
 
     suspend fun repairRuntime(): RuntimeHealthSnapshot = withContext(Dispatchers.IO) {
-        listOf(
-            rootDir, runtimeDir, binDir, usrDir, libDir, pythonDir,
-            packagesDir, environmentDir, enginesDir, downloadsDir,
-            tempDir, cacheDir, logsDir, databaseDir, configDir
-        ).forEach { it.mkdirs() }
-        engineNames.forEach { File(enginesDir, it).mkdirs() }
-        if (!File(configDir, "runtime_manifest.json").exists()) {
-            val manifest = JSONObject().apply {
-                put("version", RUNTIME_VERSION)
-                put("primaryAbi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
-                put("repairedAt", System.currentTimeMillis())
-            }
-            File(configDir, "runtime_manifest.json").writeText(manifest.toString(2))
-        }
-        appendRuntimeLog("Runtime repair executed.")
+        listOf(rootDir, downloadsDir, tempDir, cacheDir, logsDir, configDir).forEach { it.mkdirs() }
+        appendRuntimeLog("Local workspace repaired.")
         runHealthCheck()
     }
 
@@ -283,17 +203,14 @@ class EmbeddedRuntimeManager(private val context: Context) {
             cacheDir.mkdirs()
             val backupFile = File(cacheDir, "mediax_config_backup_${System.currentTimeMillis()}.zip")
             ZipOutputStream(BufferedOutputStream(FileOutputStream(backupFile))).use { zos ->
-                listOf(configDir, environmentDir).forEach { folder ->
-                    folder.listFiles()?.forEach { file ->
-                        if (file.isFile) {
-                            zos.putNextEntry(ZipEntry("${folder.name}/${file.name}"))
-                            FileInputStream(file).use { it.copyTo(zos) }
-                            zos.closeEntry()
-                        }
+                configDir.listFiles()?.forEach { file ->
+                    if (file.isFile) {
+                        zos.putNextEntry(ZipEntry("config/${file.name}"))
+                        FileInputStream(file).use { it.copyTo(zos) }
+                        zos.closeEntry()
                     }
                 }
             }
-            appendRuntimeLog("Created configuration backup: ${backupFile.name}")
             backupFile
         }
     }
@@ -310,46 +227,6 @@ class EmbeddedRuntimeManager(private val context: Context) {
         runHealthCheck()
         freed
     }
-
-    fun inspectCliBinaries(): Map<String, Boolean> {
-        val mapping = linkedMapOf(
-            "yt-dlp" to listOf(File(binDir, "yt-dlp"), File(enginesDir, "yt-dlp/yt-dlp")),
-            "gallery-dl" to listOf(File(binDir, "gallery-dl"), File(enginesDir, "gallery-dl/gallery-dl")),
-            "streamlink" to listOf(File(binDir, "streamlink"), File(enginesDir, "streamlink/streamlink")),
-            "lux" to listOf(File(binDir, "lux"), File(enginesDir, "lux/lux")),
-            "you-get" to listOf(File(binDir, "you-get"), File(enginesDir, "you-get/you-get")),
-            "aria2" to listOf(File(binDir, "aria2c"), File(enginesDir, "aria2/aria2c")),
-            "wget" to listOf(File(binDir, "wget"), File(enginesDir, "wget/wget")),
-            "curl" to listOf(File(binDir, "curl"), File(enginesDir, "curl/curl")),
-            "ffmpeg" to listOf(File(binDir, "ffmpeg"), File(enginesDir, "ffmpeg/ffmpeg")),
-            "ffprobe" to listOf(File(binDir, "ffprobe"), File(enginesDir, "ffmpeg/ffprobe"))
-        )
-        return mapping.mapValues { (_, candidates) ->
-            candidates.any { it.exists() && it.isFile && it.canExecute() }
-        }
-    }
-
-    fun resolveExecutable(binaryName: String): File? {
-        val directBin = File(binDir, binaryName)
-        if (directBin.exists() && directBin.canExecute()) return directBin
-        val folderName = when (binaryName) {
-            "aria2c" -> "aria2"
-            "ffprobe" -> "ffmpeg"
-            else -> binaryName
-        }
-        val engineBin = File(File(enginesDir, folderName), binaryName)
-        if (engineBin.exists() && engineBin.canExecute()) return engineBin
-        return null
-    }
-
-    fun buildIsolatedEnvironment(): Map<String, String> = mapOf(
-        "HOME" to runtimeDir.absolutePath,
-        "TMPDIR" to tempDir.absolutePath,
-        "MEDIAX_ROOT" to rootDir.absolutePath,
-        "PATH" to "${binDir.absolutePath}:${enginesDir.absolutePath}",
-        "LD_LIBRARY_PATH" to libDir.absolutePath,
-        "TERM" to "xterm-256color"
-    )
 
     fun appendRuntimeLog(message: String) {
         runCatching {

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
@@ -63,6 +62,7 @@ import com.example.ui.screens.RuntimeBootstrapScreen
 import com.example.ui.screens.ScannerScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TerminalScreen
+import com.example.ui.screens.TermuxSetupWizardScreen
 import com.example.ui.theme.MediaXTheme
 import kotlinx.serialization.Serializable
 
@@ -72,6 +72,7 @@ import kotlinx.serialization.Serializable
 @Serializable object EnginesRoute
 @Serializable object SettingsRoute
 @Serializable object TerminalRoute
+@Serializable object TermuxWizardRoute
 
 private data class TopLevelTab(
     val labelRes: Int,
@@ -107,6 +108,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshTermuxLocalStatus()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingShareIntent(intent)
@@ -133,6 +139,11 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
     val isAdvancedMode by viewModel.isAdvancedMode.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val healthSnapshot by viewModel.healthState.collectAsStateWithLifecycle()
+    val termuxSnapshot by viewModel.termuxSnapshot.collectAsStateWithLifecycle()
+    val termuxLogs by viewModel.termuxLogs.collectAsStateWithLifecycle()
+    val packageInstallLogs by viewModel.packageInstallLogs.collectAsStateWithLifecycle()
+    val isInstallingPackages by viewModel.isTermuxPackageInstalling.collectAsStateWithLifecycle()
+    val isWizardCompleted by viewModel.isTermuxWizardCompleted.collectAsStateWithLifecycle()
     val allTasks by viewModel.allTasks.collectAsStateWithLifecycle()
     val history by viewModel.downloadHistory.collectAsStateWithLifecycle()
     val engines by viewModel.engines.collectAsStateWithLifecycle()
@@ -146,10 +157,18 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
     val logsDialog by viewModel.engineLogsDialog.collectAsStateWithLifecycle()
 
     var activeResolutionBundle by remember { mutableStateOf<DiscoveredMediaBundle?>(null) }
+    var wizardPromptedOnce by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(isWizardCompleted) {
+        if (!isWizardCompleted && !wizardPromptedOnce) {
+            wizardPromptedOnce = true
+            navController.navigate(TermuxWizardRoute) { launchSingleTop = true }
         }
     }
 
@@ -173,7 +192,8 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
         )
     }
 
-    val showBottomBar = currentDest?.hasRoute(TerminalRoute::class) != true
+    val showBottomBar = currentDest?.hasRoute(TerminalRoute::class) != true &&
+        currentDest?.hasRoute(TermuxWizardRoute::class) != true
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -235,6 +255,7 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         isAdvancedMode = isAdvancedMode,
                         isScanning = scannerState.isScanning,
                         healthSnapshot = healthSnapshot,
+                        termuxSnapshot = termuxSnapshot,
                         activeDownloads = activeDownloads,
                         recentMedia = recentMedia,
                         engines = engines,
@@ -252,6 +273,9 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         },
                         onOpenEngines = {
                             navController.navigate(EnginesRoute) { launchSingleTop = true }
+                        },
+                        onOpenTermuxWizard = {
+                            navController.navigate(TermuxWizardRoute) { launchSingleTop = true }
                         },
                         onOpenTerminal = {
                             navController.navigate(TerminalRoute) { launchSingleTop = true }
@@ -299,6 +323,10 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         onRetryTask = viewModel::retryTask,
                         onSwitchEngine = viewModel::switchTaskEngineAndRetry,
                         onOpenFile = viewModel::openDownloadedFile,
+                        onSaveTaskToGallery = viewModel::saveTaskToGallery,
+                        onSaveHistoryToGallery = viewModel::saveHistoryToGallery,
+                        onOpenHistoryEntry = viewModel::openHistoryEntry,
+                        onSaveAllToGallery = viewModel::saveAllInAppToGallery,
                         onPauseAll = viewModel::pauseAllDownloads,
                         onResumeAll = viewModel::resumeAllPaused
                     )
@@ -307,10 +335,20 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                 composable<EnginesRoute> {
                     EnginesScreen(
                         health = healthSnapshot,
+                        termuxSnapshot = termuxSnapshot,
+                        packageSpecs = viewModel.allTermuxPackageSpecs,
+                        installLogs = packageInstallLogs,
+                        isInstalling = isInstallingPackages,
                         engines = engines,
                         isAdvancedMode = isAdvancedMode,
                         logsDialog = logsDialog,
-                        onRunHealthCheck = viewModel::runHealthCheck,
+                        onOpenSetupWizard = {
+                            navController.navigate(TermuxWizardRoute) { launchSingleTop = true }
+                        },
+                        onVerifyTermux = viewModel::verifyTermuxEnvironment,
+                        onInstallAllPackages = viewModel::installAllTermuxPackages,
+                        onInstallSelectedPackages = viewModel::installSelectedTermuxPackages,
+                        onUpdateAllPackages = viewModel::updateAllTermuxPackages,
                         onRepairRuntime = viewModel::repairRuntime,
                         onOpenTerminal = { navController.navigate(TerminalRoute) { launchSingleTop = true } },
                         onToggleEngine = viewModel::toggleEngine,
@@ -325,9 +363,26 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                     SettingsScreen(
                         settings = appSettings,
                         themeMode = themeMode,
+                        termuxSnapshot = termuxSnapshot,
+                        termuxLogs = termuxLogs,
+                        isTermuxPackageInstalling = isInstallingPackages,
                         onToggleAdvancedMode = viewModel::setAdvancedMode,
                         onThemeModeChange = viewModel::setThemeMode,
                         onUpdateSettings = viewModel::updateSettings,
+                        onOpenTermuxWizard = {
+                            navController.navigate(TermuxWizardRoute) { launchSingleTop = true }
+                        },
+                        onConnectTermux = viewModel::authorizeAndConnectTermux,
+                        onDisconnectTermux = viewModel::disconnectTermux,
+                        onRecheckTermux = viewModel::verifyTermuxEnvironment,
+                        onOpenTermux = viewModel::openTermuxApp,
+                        onOpenTermuxAppInfo = viewModel::openTermuxAppInfo,
+                        onCopySetupCommand = viewModel::copyTermuxSetupCommand,
+                        onInstallTermuxPackages = viewModel::installAllTermuxPackages,
+                        onUpdateTermuxPackages = viewModel::updateAllTermuxPackages,
+                        onRepairTermuxEnvironment = viewModel::repairTermuxEnvironment,
+                        onTestTermuxBackend = viewModel::testTermuxBackend,
+                        onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
                         onBackupConfig = viewModel::backupRuntimeConfig,
                         onClearCache = viewModel::clearTempCache
                     )
@@ -341,11 +396,35 @@ private fun MediaXAppShell(viewModel: MediaXViewModel) {
                         onBack = { navController.popBackStack() }
                     )
                 }
+
+                composable<TermuxWizardRoute> {
+                    TermuxSetupWizardScreen(
+                        snapshot = termuxSnapshot,
+                        setupCommand = viewModel.getCopyableTermuxSetupCommand(),
+                        packageSpecs = viewModel.allTermuxPackageSpecs,
+                        installLogs = packageInstallLogs,
+                        isInstalling = isInstallingPackages,
+                        onBackOrSkip = {
+                            viewModel.completeTermuxWizard()
+                            navController.popBackStack()
+                        },
+                        onFinishWizard = {
+                            viewModel.completeTermuxWizard()
+                            navController.popBackStack()
+                        },
+                        onRecheckLocal = viewModel::refreshTermuxLocalStatus,
+                        onOpenMediaXAppInfo = viewModel::openMediaXAppInfo,
+                        onOpenTermux = viewModel::openTermuxApp,
+                        onCopySetupCommand = viewModel::copyTermuxSetupCommand,
+                        onVerifySetup = viewModel::verifyTermuxEnvironment,
+                        onInstallAllPackages = viewModel::installAllTermuxPackages,
+                        onInstallSelectedPackages = viewModel::installSelectedTermuxPackages
+                    )
+                }
             }
         }
     }
 
-    // Individual Video Custom Resolution & Format Selector Modal Bottom Sheet
     activeResolutionBundle?.let { bundle ->
         val initialRes = scannerState.perItemResolution[bundle.item.itemId]
             ?: bundle.formats.firstOrNull()?.resolutionLabel

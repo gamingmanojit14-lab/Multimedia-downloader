@@ -23,7 +23,8 @@ class MediaXPreferences(private val context: Context) {
         val RUNTIME_INITIALIZED = booleanPreferencesKey("runtime_initialized")
         val ADVANCED_MODE = booleanPreferencesKey("advanced_mode")
         val THEME_MODE = stringPreferencesKey("theme_mode")
-        val TERMINAL_HISTORY = stringPreferencesKey("terminal_history")
+        val TERMUX_AUTHORIZED = booleanPreferencesKey("termux_authorized")
+        val TERMUX_WIZARD_COMPLETED = booleanPreferencesKey("termux_wizard_completed")
     }
 
     val isRuntimeInitialized: Flow<Boolean> = context.mediaXDataStore.data.map { prefs ->
@@ -39,6 +40,14 @@ class MediaXPreferences(private val context: Context) {
             .getOrDefault(ThemeMode.DARK)
     }
 
+    val isTermuxAuthorized: Flow<Boolean> = context.mediaXDataStore.data.map { prefs ->
+        prefs[Keys.TERMUX_AUTHORIZED] ?: false
+    }
+
+    val isTermuxWizardCompleted: Flow<Boolean> = context.mediaXDataStore.data.map { prefs ->
+        prefs[Keys.TERMUX_WIZARD_COMPLETED] ?: false
+    }
+
     suspend fun setRuntimeInitialized(initialized: Boolean) {
         context.mediaXDataStore.edit { it[Keys.RUNTIME_INITIALIZED] = initialized }
     }
@@ -49,5 +58,13 @@ class MediaXPreferences(private val context: Context) {
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.mediaXDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setTermuxAuthorized(authorized: Boolean) {
+        context.mediaXDataStore.edit { it[Keys.TERMUX_AUTHORIZED] = authorized }
+    }
+
+    suspend fun setTermuxWizardCompleted(completed: Boolean) {
+        context.mediaXDataStore.edit { it[Keys.TERMUX_WIZARD_COMPLETED] = completed }
     }
 }

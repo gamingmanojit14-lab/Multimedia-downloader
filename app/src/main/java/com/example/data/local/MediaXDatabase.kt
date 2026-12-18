@@ -34,7 +34,7 @@ import com.example.data.local.entity.WebpageScanEntity
         DownloadHistoryEntity::class,
         AppSettingsEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class MediaXDatabase : RoomDatabase() {
@@ -46,7 +46,8 @@ abstract class MediaXDatabase : RoomDatabase() {
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // Reserved for future schema upgrades without destructive fallback
+                db.execSQL("ALTER TABLE download_engines ADD COLUMN backendType TEXT NOT NULL DEFAULT 'TERMUX'")
+                db.execSQL("ALTER TABLE download_engines ADD COLUMN installState TEXT NOT NULL DEFAULT 'NOT_INSTALLED'")
             }
         }
 

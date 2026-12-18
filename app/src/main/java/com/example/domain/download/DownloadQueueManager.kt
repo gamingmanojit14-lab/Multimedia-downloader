@@ -8,6 +8,8 @@ import android.os.Build
 import com.example.core.runtime.EmbeddedRuntimeManager
 import com.example.core.security.UrlSecurityValidator
 import com.example.core.storage.MediaStoreExporter
+import com.example.core.termux.TermuxConstants
+import com.example.core.termux.TermuxTaskController
 import com.example.data.local.dao.DownloadDao
 import com.example.data.local.dao.SettingsDao
 import com.example.data.local.entity.AppSettingsEntity
@@ -26,9 +28,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -38,7 +42,8 @@ class DownloadQueueManager(
     private val downloadDao: DownloadDao,
     private val settingsDao: SettingsDao,
     private val engineCoordinator: EngineCoordinator,
-    private val runtimeManager: EmbeddedRuntimeManager
+    private val runtimeManager: EmbeddedRuntimeManager,
+    private val termuxTaskController: TermuxTaskController? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val scheduleMutex = Mutex()
@@ -199,25 +204,22 @@ class DownloadQueueManager(
             when (outcome) {
                 is EngineDownloadOutcome.Success -> {
                     val outFile = File(outcome.filePath)
-                    // Verify output with MediaMetadataRetriever / MediaExtractor
-                    MediaMuxerProcessor.probeLocalFile(outFile)
-                    val exportedUri = MediaStoreExporter.exportToGalleryOrDownloads(
-                        context = context,
-                        sourceFile = outFile,
-                        category = task.category,
-                        customTreeUriString = settings.customSafFolderUri
-                    )
+                    if (outFile.exists()) {
+                        MediaMuxerProcessor.probeLocalFile(outFile)
+                    }
+                    val actualBytes = if (outcome.totalBytes > 0L) outcome.totalBytes else outFile.length()
                     val latest = downloadDao.getTaskById(task.taskId) ?: task
+                    // Keep completed downloads inside the app first; user explicitly exports to Gallery later
                     downloadDao.upsertTask(
                         latest.copy(
                             status = DownloadStatus.COMPLETED.name,
                             progress = 1f,
-                            downloadedBytes = outcome.totalBytes,
-                            totalBytes = outcome.totalBytes,
+                            downloadedBytes = actualBytes,
+                            totalBytes = actualBytes,
                             speedBytesPerSec = 0L,
                             etaSeconds = 0L,
                             filePath = outcome.filePath,
-                            mediaStoreUri = exportedUri,
+                            mediaStoreUri = null,
                             errorCode = null,
                             errorMessage = null,
                             recoverySuggestion = null,
@@ -231,14 +233,14 @@ class DownloadQueueManager(
                             title = task.title,
                             originalUrl = task.originalUrl,
                             filePath = outcome.filePath,
-                            mediaStoreUri = exportedUri,
+                            mediaStoreUri = null,
                             resolution = task.selectedResolution,
                             format = task.selectedContainer,
-                            totalBytes = outcome.totalBytes,
+                            totalBytes = actualBytes,
                             engineId = task.engineId
                         )
                     )
-                    runtimeManager.appendRuntimeLog("Completed: ${task.title} (${runtimeManager.formatBytes(outcome.totalBytes)})")
+                    runtimeManager.appendRuntimeLog("Downloaded to app storage: ${task.title} (${runtimeManager.formatBytes(actualBytes)})")
                 }
 
                 is EngineDownloadOutcome.Paused -> {
@@ -337,6 +339,69 @@ class DownloadQueueManager(
                 updatedAt = System.currentTimeMillis()
             )
         )
+    }
+
+    suspend fun saveTaskToGallery(taskId: String): Result<String> = withContext(Dispatchers.IO) {
+        val task = downloadDao.getTaskById(taskId)
+            ?: return@withContext Result.failure(IllegalStateException("Download record not found."))
+        val path = task.filePath
+            ?: return@withContext Result.failure(IllegalStateException("Local file path is missing."))
+        val exportResult = exportPathToGallery(path, task.category)
+        exportResult.onSuccess { exportedUri ->
+            downloadDao.updateTaskMediaStoreUri(task.taskId, exportedUri)
+            downloadDao.updateHistoryMediaStoreUriByTaskId(task.taskId, exportedUri)
+            runtimeManager.appendRuntimeLog("Saved to Gallery: ${task.title}")
+        }
+        exportResult
+    }
+
+    suspend fun saveHistoryEntryToGallery(historyId: String): Result<String> = withContext(Dispatchers.IO) {
+        val entry = downloadDao.getHistoryById(historyId)
+            ?: return@withContext Result.failure(IllegalStateException("Library entry not found."))
+        val inferredCategory = when (entry.format.uppercase()) {
+            "JPG", "JPEG", "PNG", "WEBP", "GIF", "BMP", "HEIC" -> "IMAGE"
+            "MP3", "M4A", "AAC", "OPUS", "FLAC", "WAV", "OGG" -> "AUDIO"
+            else -> "VIDEO"
+        }
+        val exportResult = exportPathToGallery(entry.filePath, inferredCategory)
+        exportResult.onSuccess { exportedUri ->
+            downloadDao.updateHistoryMediaStoreUri(entry.historyId, exportedUri)
+            downloadDao.updateTaskMediaStoreUri(entry.taskId, exportedUri)
+            runtimeManager.appendRuntimeLog("Saved to Gallery: ${entry.title}")
+        }
+        exportResult
+    }
+
+    suspend fun saveAllInAppToGallery(): Int = withContext(Dispatchers.IO) {
+        val completed = downloadDao.observeCompletedTasks().first()
+        var savedCount = 0
+        for (task in completed) {
+            if (task.mediaStoreUri.isNullOrBlank() && saveTaskToGallery(task.taskId).isSuccess) {
+                savedCount++
+            }
+        }
+        savedCount
+    }
+
+    private suspend fun exportPathToGallery(filePath: String, category: String): Result<String> {
+        if (filePath.startsWith(TermuxConstants.MEDIAX_TERMUX_VAULT_DIR)) {
+            val controller = termuxTaskController
+                ?: return Result.failure(IllegalStateException("Termux controller unavailable."))
+            return controller.saveVaultFileToGallery(filePath, category)
+        }
+
+        val sourceFile = File(filePath)
+        if (!sourceFile.exists() || !sourceFile.isFile) {
+            return Result.failure(IllegalStateException("File no longer exists inside app storage."))
+        }
+        val settings = settingsDao.getSettingsOnce()
+        val uri = MediaStoreExporter.exportToGalleryOrDownloads(
+            context = context,
+            sourceFile = sourceFile,
+            category = category,
+            customTreeUriString = settings?.customSafFolderUri
+        ) ?: return Result.failure(IllegalStateException("Could not write file to Android Gallery/MediaStore."))
+        return Result.success(uri)
     }
 
     suspend fun pauseAll() {

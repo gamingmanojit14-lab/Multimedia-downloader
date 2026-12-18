@@ -1,43 +1,35 @@
 # MediaX — Universal Media Downloader
 
-MediaX is a Material 3 Jetpack Compose Android application designed with a modular Clean Architecture + MVVM foundation, Room SQLite persistence, an isolated private userspace runtime (`filesDir/MediaX/`), an HTML/WebView webpage media scanner, per-video resolution selection, and a multi-engine download queue.
+MediaX is a Material 3 Jetpack Compose Android application built with Clean Architecture + MVVM, Room SQLite persistence, native Kotlin HTTP/HLS/DASH download pipelines, an HTML/WebView webpage media scanner, per-video resolution selection, and an **external Termux backend** powered by the official `com.termux.RUN_COMMAND` API.
 
 ## Architecture Overview
 
-- **Core Runtime & Security (`com.example.core.*`)**
-  - `EmbeddedRuntimeManager`: Creates and verifies the isolated `MediaX/` directory tree (`runtime/{bin,usr,lib,python,packages,environment}`, `engines/*`, `downloads/`, `temp/`, `cache/`, `logs/`, `database/`, `config/`), detects device CPU ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`), monitors storage/RAM, and provides health checks, repair, and config backup.
-  - `SandboxedTerminalExecutor`: Executes built-in runtime diagnostics and installed sandbox executables using argument arrays (`ProcessBuilder`), isolated environment variables, timeouts, and path confinement inside `MediaX/`.
-  - `UrlSecurityValidator` & `NetworkClientFactory`: Enforces SSRF protection (blocking loopback, link-local, private, and CGNAT IP literals and DNS resolutions), validates redirects, sanitizes filenames against path traversal, and redacts sensitive headers from logs.
-  - `MediaStoreExporter`: Exports completed downloads to Android MediaStore (`Movies/MediaX`, `Music/MediaX`, `Pictures/MediaX`, `Downloads/MediaX`) or a user-selected Storage Access Framework (SAF) folder without broad storage permissions.
+- **External Termux Execution (`com.example.core.termux.*`)**
+  - `TermuxConnectionManager`: Detects `com.termux`, checks Termux version and `RunCommandService` availability, verifies `com.termux.permission.RUN_COMMAND`, inspects `allow-external-apps=true` in `~/.termux/termux.properties`, probes architecture (`uname -m`) and executables (`command -v` for `python`, `ffmpeg`, `ffprobe`, `yt-dlp`, `aria2c`, `gallery-dl`, `streamlink`, `lux`, `you-get`, `wget`, `curl`), and supports disconnect/reconnect.
+  - `TermuxResultService`: Internal `PendingIntent` callback receiver capturing `exitCode`, `stdout`, `stderr`, and Termux service error codes.
+  - `TermuxPackageManager`: Deploys MediaX's fixed scripts (`~/.mediax/scripts/mediax_pkg.sh` and `mediax_supervisor.sh`) only after explicit user authorization, installs/updates/repairs Termux packages (`python`, `ffmpeg`, `aria2`, `curl`, `wget`, `git`, `jq`, `openssl`, `nodejs`, `yt-dlp`, `gallery-dl`, `streamlink`, `you-get`, `lux`), skips healthy executables, and streams install logs.
+  - `TermuxTaskController`: Launches, polls, pauses, resumes, and cancels background tasks inside Termux using structured argument arrays, plus JSON metadata inspection (`yt-dlp`) and merging/inspection (`ffmpeg` / `ffprobe`).
+  - **Setup Wizard (`TermuxSetupWizardScreen`)**: Guides users step-by-step through Termux detection, `RUN_COMMAND` permission via Android App Info, enabling `allow-external-apps=true`, configuring `termux-setup-storage`, verifying connectivity, and authorizing package installation.
 
-- **Data Persistence (`com.example.data.local.*`)**
-  - Room + SQLite (`MediaXDatabase`) storing `DownloadTaskEntity`, `MediaItemEntity`, `MediaFormatEntity`, `DownloadEngineEntity`, `EngineVersionEntity`, `WebpageScanEntity`, `ScanResultEntity`, `RuntimeConfigurationEntity`, `DownloadHistoryEntity`, and `AppSettingsEntity`.
-  - DataStore (`MediaXPreferences`) storing UI mode (`Simple` / `Advanced`), theme preference (`Dark` / `Light` / `System`), and runtime initialization status.
+- **Local Workspace & Native Kotlin Engines (`com.example.core.*`, `com.example.domain.*`)**
+  - `EmbeddedRuntimeManager`: Manages MediaX's lightweight local workspace (`MediaX/{downloads, temp, cache, logs, config}`) without installing CLI binaries into private app storage.
+  - `NativeHttpDownloadEngine` & `NativeHlsDashEngine`: Always-ready built-in Kotlin OkHttp Range-resumable downloader, `.m3u8` / `.mpd` manifest parser, and `MediaExtractor` + `MediaMuxer` merger.
+  - `WebpageMediaScanner`: Combines Jsoup HTML parsing, headless WebView DOM/request interception, and optional Termux `yt-dlp` inspection.
+  - `ResolutionSelectorLogic`: Enforces exact per-video resolution matching—never silently substituting a lower resolution.
+  - `SandboxedTerminalExecutor`: Read-only diagnostics console (`health`, `termux`, `engines`, `abi`, `df`, `curl -I <url>`, `help`, `clear`). Arbitrary shell execution is disabled.
 
-- **Media Engines & Webpage Scanner (`com.example.domain.*`)**
-  - `NativeHttpDownloadEngine`: Real OkHttp-based multi-connection / Range-resumable downloader with `.part` crash recovery and speed/ETA telemetry.
-  - `NativeHlsDashEngine`: Real HLS (`.m3u8`) and DASH (`.mpd`) parser + segment downloader with Android `MediaExtractor` + `MediaMuxer` audio/video track merging.
-  - `CliEngineAdapter`: Independent adapters for `yt-dlp`, `gallery-dl`, `streamlink`, `lux`, `you-get`, `aria2`, `wget`, `curl`, `ffmpeg`, and `ffprobe`. Each adapter strictly inspects executable presence in `MediaX/runtime/bin` or `MediaX/engines/*` and never reports uninstalled binaries as ready.
-  - `WebpageMediaScanner`: Combines Jsoup HTML parsing (`<video>`, `<audio>`, `<source>`, Open Graph, JSON-LD, regex media links, gallery `<img>`), headless WebView JS/DOM + request interception, and manifest probing to list all discoverable media items independently.
-  - `ResolutionSelectorLogic`: Enforces exact per-video resolution matching—never silently substituting a lower resolution when a requested quality is unavailable.
+## Testing & Verification
 
-- **Background Execution (`com.example.service.*`)**
-  - `MediaDownloadService`: Compliant `dataSync` Foreground Service displaying live download/merge notification progress.
-  - `MediaRecoveryWorker`: Periodic WorkManager job checking runtime health and syncing engine status.
-
-## Building the APK
-
-```bash
-./gradlew :app:assembleDebug
-```
-
-## Running Automated Tests
+Run JVM unit and Robolectric tests:
 
 ```bash
 ./gradlew :app:testDebugUnitTest
 ```
 
-## Technical Notes & Policy Compliance
+Build the debug APK:
 
-- **No Dynamic Code Loading (DCL)**: To comply with Android & Google Play integrity rules, MediaX does not download or execute unbundled `.dex`, `.jar`, `.apk`, or `.so` binaries from remote servers at runtime. Native HTTP, HLS/DASH, and `MediaMuxer` pipelines work out of the box, while optional CLI adapters remain honestly marked `Not Installed` unless compatible binaries are packaged in the build.
-- **DRM & Access Respect**: Encrypted/DRM streams (`#EXT-X-KEY` or DASH `<ContentProtection>`) are detected and blocked with a clear user explanation rather than bypassed.
+```bash
+./gradlew :app:assembleDebug
+```
+
+> **Note on Device Testing**: Full end-to-end IPC with the external Termux app (`com.termux.RUN_COMMAND`), `allow-external-apps=true`, and ARM64 Termux binaries (`yt-dlp`, `ffmpeg`, `aria2c`) requires a physical Android device with Termux installed and cannot be executed on a headless Linux build host without Termux or an emulator.

@@ -12,17 +12,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Queue
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -62,6 +67,10 @@ fun DownloadsScreen(
     onRetryTask: (String) -> Unit,
     onSwitchEngine: (DownloadTaskEntity) -> Unit,
     onOpenFile: (DownloadTaskEntity) -> Unit,
+    onSaveTaskToGallery: (String) -> Unit,
+    onSaveHistoryToGallery: (String) -> Unit,
+    onOpenHistoryEntry: (DownloadHistoryEntity) -> Unit,
+    onSaveAllToGallery: () -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit
 ) {
@@ -88,6 +97,9 @@ fun DownloadsScreen(
     }
     val completedTasks = remember(allTasks) {
         allTasks.filter { it.status == DownloadStatus.COMPLETED.name }
+    }
+    val inAppOnlyCount = remember(completedTasks) {
+        completedTasks.count { it.mediaStoreUri.isNullOrBlank() }
     }
 
     val tabs = listOf(
@@ -219,8 +231,52 @@ fun DownloadsScreen(
                     }
                     2 -> {
                         if (completedTasks.isEmpty()) {
-                            item { EmptyDownloadsPlaceholder("No completed downloads yet", "Finished downloads are automatically exported to MediaStore.") }
+                            item {
+                                EmptyDownloadsPlaceholder(
+                                    "No completed downloads yet",
+                                    "Downloaded videos, photos, and audio stay inside MediaX first until you tap Save to Gallery."
+                                )
+                            }
                         } else {
+                            if (inAppOnlyCount > 0) {
+                                item {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = MaterialTheme.shapes.large,
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        border = BorderStroke(1.dp, extColors.hairlineBorder)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "$inAppOnlyCount item(s) stored in app",
+                                                    style = MaterialTheme.typography.titleSmall
+                                                )
+                                                Text(
+                                                    text = "Export individually below or save all to Gallery.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            Button(
+                                                onClick = onSaveAllToGallery,
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .testTag("save_all_to_gallery_button")
+                                            ) {
+                                                Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Save All")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             items(completedTasks, key = { it.taskId }) { task ->
                                 DownloadTaskCard(
                                     task = task,
@@ -229,35 +285,82 @@ fun DownloadsScreen(
                                     onCancel = { onCancelTask(task.taskId) },
                                     onRetry = {},
                                     onSwitchEngine = {},
-                                    onOpenFile = { onOpenFile(task) }
+                                    onOpenFile = { onOpenFile(task) },
+                                    onSaveToGallery = { onSaveTaskToGallery(task.taskId) }
                                 )
                             }
                         }
                     }
                     else -> {
                         if (history.isEmpty()) {
-                            item { EmptyDownloadsPlaceholder("Media Library empty", "Downloaded videos, audio tracks, and galleries are indexed here.") }
+                            item {
+                                EmptyDownloadsPlaceholder(
+                                    "Media Library empty",
+                                    "Downloaded media stays inside MediaX first; tap Save to Gallery anytime to export it."
+                                )
+                            }
                         } else {
                             items(history, key = { it.historyId }) { entry ->
+                                val alreadyInGallery = !entry.mediaStoreUri.isNullOrBlank()
                                 Surface(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("library_item_${entry.historyId}"),
                                     shape = MaterialTheme.shapes.large,
                                     color = MaterialTheme.colorScheme.surface,
                                     border = BorderStroke(1.dp, extColors.hairlineBorder)
                                 ) {
-                                    Row(
+                                    Column(
                                         modifier = Modifier.padding(14.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = extColors.healthy)
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(entry.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                StatusPill(entry.resolution, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
-                                                StatusPill(entry.format, MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
-                                                Text(formatByteCount(entry.totalBytes), style = MonoTextStyles.badge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.FolderOpen,
+                                                contentDescription = null,
+                                                tint = if (alreadyInGallery) extColors.healthy else MaterialTheme.colorScheme.primary
+                                            )
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(entry.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    StatusPill(entry.resolution, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                                                    StatusPill(entry.format, MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    StatusPill(
+                                                        text = if (alreadyInGallery) "In Gallery" else "In App",
+                                                        bg = if (alreadyInGallery) extColors.healthy.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                        fg = if (alreadyInGallery) extColors.healthy else MaterialTheme.colorScheme.primary
+                                                    )
+                                                    if (entry.totalBytes > 0L) {
+                                                        Text(formatByteCount(entry.totalBytes), style = MonoTextStyles.badge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    }
+                                                }
                                             }
+                                            IconButton(onClick = { onOpenHistoryEntry(entry) }) {
+                                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open ${entry.title}", modifier = Modifier.size(20.dp))
+                                            }
+                                        }
+
+                                        FilledTonalButton(
+                                            onClick = { onSaveHistoryToGallery(entry.historyId) },
+                                            enabled = !alreadyInGallery,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("save_history_to_gallery_${entry.historyId}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (alreadyInGallery) Icons.Rounded.CheckCircle else Icons.Rounded.PhotoLibrary,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(if (alreadyInGallery) "Saved to Gallery" else "Save to Gallery")
                                         }
                                     }
                                 }

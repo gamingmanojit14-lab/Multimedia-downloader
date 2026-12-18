@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Environment
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +15,9 @@ import com.example.core.runtime.RuntimeHealthSnapshot
 import com.example.core.runtime.TerminalLine
 import com.example.core.security.UrlSecurityValidator
 import com.example.core.security.UrlValidationResult
+import com.example.core.termux.TermuxConstants
+import com.example.core.termux.TermuxEnvironmentSnapshot
+import com.example.core.termux.TermuxPackageSpec
 import com.example.data.local.ThemeMode
 import com.example.data.local.entity.AppSettingsEntity
 import com.example.data.local.entity.DownloadEngineEntity
@@ -60,6 +64,8 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     private val db = container.database
     private val prefs = container.preferences
     private val runtime = container.runtimeManager
+    private val termuxConnection = container.termuxConnectionManager
+    private val termuxPackages = container.termuxPackageManager
     private val scanner = container.webpageScanner
     private val queueManager = container.downloadQueueManager
     private val engineCoordinator = container.engineCoordinator
@@ -74,8 +80,22 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     val themeMode: StateFlow<ThemeMode> = prefs.themeMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.DARK)
 
+    val isTermuxAuthorized: StateFlow<Boolean> = prefs.isTermuxAuthorized
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val isTermuxWizardCompleted: StateFlow<Boolean> = prefs.isTermuxWizardCompleted
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     val bootstrapState: StateFlow<RuntimeBootstrapState> = runtime.bootstrapState
     val healthState: StateFlow<RuntimeHealthSnapshot?> = runtime.healthState
+
+    val termuxSnapshot: StateFlow<TermuxEnvironmentSnapshot> = termuxConnection.snapshot
+    val termuxLogs: StateFlow<List<String>> = termuxConnection.logs
+    val packageInstallLogs: StateFlow<List<String>> = termuxPackages.installLogs
+    val isTermuxPackageInstalling: StateFlow<Boolean> = termuxPackages.isInstalling
+
+    val allTermuxPackageSpecs: List<TermuxPackageSpec> =
+        termuxPackages.coreSystemPackages + termuxPackages.pythonTools + termuxPackages.additionalEngines
 
     val allTasks: StateFlow<List<DownloadTaskEntity>> = db.downloadDao().observeAllTasks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -106,8 +126,8 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _terminalLines = MutableStateFlow(
         listOf(
-            TerminalLine("MediaX Embedded Runtime Shell v2.4.0"),
-            TerminalLine("Type 'help' for built-in diagnostics or run installed binaries.")
+            TerminalLine("MediaX Read-Only Diagnostics Console v3.0"),
+            TerminalLine("Type 'help' for Termux backend, engine & workspace status commands.")
         )
     )
     val terminalLines: StateFlow<List<TerminalLine>> = _terminalLines.asStateFlow()
@@ -115,7 +135,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     private val _terminalHistory = MutableStateFlow<List<String>>(emptyList())
     val terminalHistory: StateFlow<List<String>> = _terminalHistory.asStateFlow()
 
-    private val _terminalPath = MutableStateFlow("/MediaX")
+    private val _terminalPath = MutableStateFlow("mediax://termux-diagnostics")
     val terminalPath: StateFlow<String> = _terminalPath.asStateFlow()
 
     private val _snackbarEvents = MutableSharedFlow<String>()
@@ -125,6 +145,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     val engineLogsDialog: StateFlow<Pair<String, List<String>>?> = _engineLogsDialog.asStateFlow()
 
     init {
+        termuxConnection.refreshLocalStatus()
         if (!runtime.isRuntimePresent()) {
             startBootstrap()
         } else {
@@ -140,6 +161,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             runtime.initializeRuntime().collect { state ->
                 if (state.isInitialized) {
+                    termuxConnection.refreshLocalStatus()
                     engineCoordinator.syncEnginesToDatabase()
                     val health = runtime.runHealthCheck()
                     db.settingsDao().saveRuntimeConfig(
@@ -161,6 +183,173 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
     }
+
+    // --- Termux Integration Actions ---
+
+    fun getCopyableTermuxSetupCommand(): String = termuxPackages.buildCopyableSetupCommand()
+
+    fun copyTermuxSetupCommand() {
+        val cmd = termuxPackages.buildCopyableSetupCommand()
+        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Termux Setup Command", cmd))
+        emitMessage("Termux setup command copied to clipboard.")
+    }
+
+    fun refreshTermuxLocalStatus() {
+        viewModelScope.launch {
+            termuxConnection.refreshLocalStatus()
+            engineCoordinator.syncEnginesToDatabase()
+        }
+    }
+
+    fun authorizeAndConnectTermux() {
+        viewModelScope.launch {
+            prefs.setTermuxAuthorized(true)
+            termuxConnection.setUserAuthorized(true)
+            val snap = termuxConnection.reconnect()
+            engineCoordinator.syncEnginesToDatabase()
+            emitMessage(
+                when (snap.connectionState) {
+                    com.example.core.termux.TermuxConnectionState.CONNECTED_READY ->
+                        "Termux connected (${snap.termuxArch ?: snap.deviceArch})."
+                    com.example.core.termux.TermuxConnectionState.NOT_INSTALLED ->
+                        "Termux (com.termux) is not installed on this device."
+                    com.example.core.termux.TermuxConnectionState.PERMISSION_REQUIRED ->
+                        "Grant RUN_COMMAND permission in App Info to verify Termux."
+                    com.example.core.termux.TermuxConnectionState.EXTERNAL_APPS_DISABLED ->
+                        "Enable allow-external-apps=true inside Termux first."
+                    else -> snap.lastError ?: "Termux status updated: ${snap.connectionState}"
+                }
+            )
+        }
+    }
+
+    fun disconnectTermux() {
+        viewModelScope.launch {
+            termuxConnection.disconnect()
+            prefs.setTermuxAuthorized(false)
+            termuxConnection.setUserAuthorized(false)
+            engineCoordinator.syncEnginesToDatabase()
+            emitMessage("Termux backend disconnected.")
+        }
+    }
+
+    fun verifyTermuxEnvironment() {
+        viewModelScope.launch {
+            val local = termuxConnection.refreshLocalStatus()
+            if (!local.isUserAuthorized) {
+                prefs.setTermuxAuthorized(true)
+                termuxConnection.setUserAuthorized(true)
+            }
+            val snap = termuxConnection.checkRuntimeHealth()
+            engineCoordinator.syncEnginesToDatabase()
+            emitMessage(
+                if (snap.connectionState == com.example.core.termux.TermuxConnectionState.CONNECTED_READY) {
+                    val readyCount = snap.tools.values.count { it.isHealthy }
+                    "Termux healthy • $readyCount/${snap.tools.size} tools ready"
+                } else {
+                    snap.lastError ?: "Termux state: ${snap.connectionState}"
+                }
+            )
+        }
+    }
+
+    fun installAllTermuxPackages() {
+        viewModelScope.launch {
+            prefs.setTermuxAuthorized(true)
+            termuxConnection.setUserAuthorized(true)
+            val res = termuxPackages.installAllPackages()
+            engineCoordinator.syncEnginesToDatabase()
+            emitMessage(
+                if (res.isSuccess) "Termux package installation finished."
+                else res.errorMessage ?: "Package installation encountered errors. Check logs."
+            )
+        }
+    }
+
+    fun installSelectedTermuxPackages(packageIds: List<String>) {
+        if (packageIds.isEmpty()) {
+            emitMessage("Select at least one package to install.")
+            return
+        }
+        viewModelScope.launch {
+            prefs.setTermuxAuthorized(true)
+            termuxConnection.setUserAuthorized(true)
+            val res = termuxPackages.installPackages(packageIds)
+            engineCoordinator.syncEnginesToDatabase()
+            emitMessage(
+                if (res.isSuccess) "Installed selected package(s) in Termux."
+                else res.errorMessage ?: "Selected installation reported errors."
+            )
+        }
+    }
+
+    fun updateAllTermuxPackages() {
+        viewModelScope.launch {
+            prefs.setTermuxAuthorized(true)
+            termuxConnection.setUserAuthorized(true)
+            val res = termuxPackages.updateAllPackages()
+            engineCoordinator.syncEnginesToDatabase()
+            emitMessage(
+                if (res.isSuccess) "Termux packages updated."
+                else res.errorMessage ?: "Update failed. Verify Termux connection."
+            )
+        }
+    }
+
+    fun repairTermuxEnvironment() {
+        viewModelScope.launch {
+            prefs.setTermuxAuthorized(true)
+            termuxConnection.setUserAuthorized(true)
+            val res = termuxPackages.repairEnvironment()
+            engineCoordinator.syncEnginesToDatabase()
+            emitMessage(
+                if (res.isSuccess) "Termux dpkg/pkg repair completed."
+                else res.errorMessage ?: "Repair encountered errors."
+            )
+        }
+    }
+
+    fun testTermuxBackend() {
+        viewModelScope.launch {
+            prefs.setTermuxAuthorized(true)
+            termuxConnection.setUserAuthorized(true)
+            val snap = termuxConnection.checkRuntimeHealth()
+            engineCoordinator.syncEnginesToDatabase()
+            val msg = if (snap.connectionState == com.example.core.termux.TermuxConnectionState.CONNECTED_READY) {
+                "Backend test passed (${snap.termuxArch ?: snap.deviceArch})."
+            } else {
+                snap.lastError ?: "Backend test status: ${snap.connectionState}"
+            }
+            emitMessage(msg)
+        }
+    }
+
+    fun openTermuxApp() {
+        if (!termuxConnection.openTermuxApp()) {
+            emitMessage("Termux app (com.termux) could not be launched.")
+        }
+    }
+
+    fun openMediaXAppInfo() {
+        termuxConnection.openAppInfoForMediaX()
+    }
+
+    fun openTermuxAppInfo() {
+        termuxConnection.openAppInfoForTermux()
+    }
+
+    fun openBatteryOptimizationSettings() {
+        termuxConnection.openBatteryOptimizationSettings()
+    }
+
+    fun completeTermuxWizard() {
+        viewModelScope.launch {
+            prefs.setTermuxWizardCompleted(true)
+        }
+    }
+
+    // --- URL / Scanner / Queue Actions ---
 
     fun setUrlInput(value: String) {
         _urlInput.value = value
@@ -208,7 +397,6 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             }
             applyScanUpdate(target, finalResult)
 
-            // Persist scan & discovered items to Room
             val scanId = finalResult.discoveredItems.firstOrNull()?.item?.scanId ?: UUID.randomUUID().toString()
             db.scanDao().insertScan(
                 WebpageScanEntity(
@@ -305,7 +493,6 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                     enqueueAndNotify(task)
                 },
                 onFailure = {
-                    // Fallback: scan webpage to discover embedded media
                     emitMessage("Direct inspection found webpage — scanning for embedded media…")
                     scanWebpage(valid.normalizedUrl)
                 }
@@ -320,7 +507,6 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             val streamUrl = fmt?.streamUrl ?: item.mediaUrl
             val chosenEngine = engineCoordinator.selectEngineForUrl(streamUrl, config.engineId)
 
-            // Remember per-item resolution & container on Scanner card too
             _scannerState.value = _scannerState.value.copy(
                 perItemResolution = _scannerState.value.perItemResolution + (item.itemId to config.resolutionLabel),
                 perItemContainer = _scannerState.value.perItemContainer + (item.itemId to config.container)
@@ -492,7 +678,10 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateEngine(engineId: String) {
         viewModelScope.launch {
+            prefs.setTermuxAuthorized(true)
+            termuxConnection.setUserAuthorized(true)
             val result = engineCoordinator.getEngineById(engineId).update()
+            engineCoordinator.syncEnginesToDatabase()
             result.fold(
                 onSuccess = { emitMessage(it) },
                 onFailure = { emitMessage(it.message ?: "Update unavailable") }
@@ -501,8 +690,11 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun showEngineLogs(engineName: String) {
-        val logs = runtime.readRecentLogs(80)
-        _engineLogsDialog.value = engineName to logs.ifEmpty { listOf("No runtime log entries recorded yet.") }
+        val combined = (termuxPackages.installLogs.value + termuxConnection.logs.value + runtime.readRecentLogs(60))
+            .takeLast(120)
+        _engineLogsDialog.value = engineName to combined.ifEmpty {
+            listOf("No Termux or workspace log entries recorded yet.")
+        }
     }
 
     fun dismissEngineLogs() {
@@ -512,16 +704,28 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     fun runHealthCheck() {
         viewModelScope.launch {
             val health = runtime.runHealthCheck()
+            val termuxSnap = termuxConnection.checkRuntimeHealth()
             engineCoordinator.syncEnginesToDatabase()
-            emitMessage(if (health.isHealthy) "Runtime healthy (${runtime.formatBytes(health.storageUsedBytes)} used)" else health.issues.firstOrNull() ?: "Attention needed")
+            val termuxReady = termuxSnap.tools.values.count { it.isHealthy }
+            emitMessage(
+                if (health.isHealthy) {
+                    "Workspace healthy • Termux: ${termuxSnap.connectionState} ($termuxReady tools ready)"
+                } else {
+                    health.issues.firstOrNull() ?: "Attention needed"
+                }
+            )
         }
     }
 
     fun repairRuntime() {
         viewModelScope.launch {
             runtime.repairRuntime()
+            if (termuxSnapshot.value.hasRunCommandPermission && isTermuxAuthorized.value) {
+                termuxPackages.installSupervisorScripts()
+                termuxPackages.repairEnvironment()
+            }
             engineCoordinator.syncEnginesToDatabase()
-            emitMessage("Runtime directories and manifest repaired.")
+            emitMessage("Workspace and Termux backend check repaired.")
         }
     }
 
@@ -566,18 +770,77 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun saveTaskToGallery(taskId: String) {
+        viewModelScope.launch {
+            queueManager.saveTaskToGallery(taskId).fold(
+                onSuccess = { emitMessage("Saved to Gallery!") },
+                onFailure = { err -> emitMessage(err.message ?: "Failed to save to Gallery.") }
+            )
+        }
+    }
+
+    fun saveHistoryToGallery(historyId: String) {
+        viewModelScope.launch {
+            queueManager.saveHistoryEntryToGallery(historyId).fold(
+                onSuccess = { emitMessage("Saved to Gallery!") },
+                onFailure = { err -> emitMessage(err.message ?: "Failed to save to Gallery.") }
+            )
+        }
+    }
+
+    fun saveAllInAppToGallery() {
+        viewModelScope.launch {
+            val count = queueManager.saveAllInAppToGallery()
+            emitMessage(
+                if (count > 0) "Saved $count item(s) to Gallery!"
+                else "No pending in-app media items to export."
+            )
+        }
+    }
+
     fun openDownloadedFile(task: DownloadTaskEntity) {
-        val path = task.filePath
-        val uriStr = task.mediaStoreUri
+        openMediaTarget(rawPath = task.filePath, uriStr = task.mediaStoreUri)
+    }
+
+    fun openHistoryEntry(entry: DownloadHistoryEntity) {
+        openMediaTarget(rawPath = entry.filePath, uriStr = entry.mediaStoreUri)
+    }
+
+    private fun openMediaTarget(rawPath: String?, uriStr: String?) {
         val ctx = getApplication<Application>()
+        val mappedSharedFile = rawPath?.let { p ->
+            val prefix = "${TermuxConstants.TERMUX_HOME_DIR_PATH}/storage/shared/"
+            if (p.startsWith(prefix)) {
+                @Suppress("DEPRECATION")
+                File(Environment.getExternalStorageDirectory(), p.removePrefix(prefix))
+            } else {
+                File(p)
+            }
+        }
         try {
             val uri = when {
-                !uriStr.isNullOrBlank() -> android.net.Uri.parse(uriStr)
-                !path.isNullOrBlank() && File(path).exists() -> android.net.Uri.fromFile(File(path))
+                !uriStr.isNullOrBlank() && (uriStr.startsWith("content://") || uriStr.startsWith("file://")) ->
+                    android.net.Uri.parse(uriStr)
+                !uriStr.isNullOrBlank() && File(uriStr).exists() -> {
+                    runCatching {
+                        FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", File(uriStr))
+                    }.getOrElse { android.net.Uri.fromFile(File(uriStr)) }
+                }
+                mappedSharedFile != null && mappedSharedFile.exists() -> {
+                    runCatching {
+                        FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", mappedSharedFile)
+                    }.getOrElse { android.net.Uri.fromFile(mappedSharedFile) }
+                }
                 else -> null
             }
             if (uri == null) {
-                emitMessage("File no longer exists on disk.")
+                emitMessage(
+                    if (rawPath?.startsWith(TermuxConstants.MEDIAX_TERMUX_VAULT_DIR) == true) {
+                        "Stored in Termux vault. Tap 'Save to Gallery' to export it to your Gallery."
+                    } else {
+                        "Saved in app: ${rawPath ?: "MediaX/downloads"}"
+                    }
+                )
                 return
             }
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -586,7 +849,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             }
             ctx.startActivity(intent)
         } catch (_: Exception) {
-            emitMessage("Saved at: ${path ?: uriStr ?: "MediaX/downloads"}")
+            emitMessage("Saved at: ${mappedSharedFile?.absolutePath ?: rawPath ?: uriStr ?: "MediaX/downloads"}")
         }
     }
 

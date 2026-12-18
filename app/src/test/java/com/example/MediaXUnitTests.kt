@@ -2,6 +2,7 @@ package com.example
 
 import com.example.core.security.UrlSecurityValidator
 import com.example.core.security.UrlValidationResult
+import com.example.core.termux.TermuxConstants
 import com.example.data.local.entity.MediaFormatEntity
 import com.example.domain.media.ManifestParser
 import com.example.domain.media.ResolutionSelectorLogic
@@ -139,5 +140,16 @@ class MediaXUnitTests {
         val exactResult = ResolutionSelectorLogic.resolveSelection("720p HD", available, StreamMode.VIDEO_AUDIO)
         assertTrue(exactResult.isAvailable)
         assertEquals("f1", exactResult.exactMatch?.formatId)
+    }
+
+    @Test
+    fun `termux constants match official RUN_COMMAND API`() {
+        assertEquals("com.termux", TermuxConstants.TERMUX_PACKAGE_NAME)
+        assertEquals("com.termux.permission.RUN_COMMAND", TermuxConstants.PERMISSION_RUN_COMMAND)
+        assertEquals("com.termux.RUN_COMMAND", TermuxConstants.RunCommandService.ACTION_RUN_COMMAND)
+        assertEquals("com.termux.app.RunCommandService", TermuxConstants.RunCommandService.SERVICE_NAME)
+        assertEquals("com.termux.RUN_COMMAND_PATH", TermuxConstants.RunCommandService.EXTRA_COMMAND_PATH)
+        assertEquals("com.termux.RUN_COMMAND_ARGUMENTS", TermuxConstants.RunCommandService.EXTRA_ARGUMENTS)
+        assertEquals("com.termux.RUN_COMMAND_PENDING_INTENT", TermuxConstants.RunCommandService.EXTRA_PENDING_INTENT)
     }
 }

@@ -82,11 +82,11 @@ fun RuntimeBootstrapScreen(
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
                 Text(
-                    text = "MediaX Runtime Setup",
+                    text = "MediaX Workspace Setup",
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "Preparing your isolated, root-free embedded userspace and media extraction stack.",
+                    text = "Preparing your local workspace and built-in Kotlin HTTP/HLS media stack.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

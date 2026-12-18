@@ -99,13 +99,13 @@ fun TerminalScreen(
                 },
                 title = {
                     Column {
-                        Text("Sandboxed Terminal", style = MaterialTheme.typography.titleMedium, color = TerminalText)
+                        Text("Diagnostics Console", style = MaterialTheme.typography.titleMedium, color = TerminalText)
                         Text(currentPath, style = MonoTextStyles.badge, color = TerminalPrompt)
                     }
                 },
                 actions = {
                     StatusPill(
-                        text = "ISOLATED",
+                        text = "READ-ONLY",
                         bg = EmeraldHealthy.copy(alpha = 0.16f),
                         fg = EmeraldHealthy,
                         modifier = Modifier.padding(end = 12.dp)
@@ -149,7 +149,7 @@ fun TerminalScreen(
                 }
 
                 // Quick-command pill bar
-                val quickCommands = listOf("health", "engines", "abi", "df", "ls", "env", "help", "clear")
+                val quickCommands = listOf("health", "termux", "engines", "abi", "df", "help", "clear")
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

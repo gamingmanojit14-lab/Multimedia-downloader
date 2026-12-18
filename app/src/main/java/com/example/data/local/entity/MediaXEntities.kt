@@ -114,6 +114,8 @@ data class DownloadEngineEntity(
     val displayName: String,
     val description: String,
     val category: String,
+    val backendType: String = "TERMUX",
+    val installState: String = "NOT_INSTALLED",
     val isBuiltInNative: Boolean,
     val isInstalled: Boolean,
     val isEnabled: Boolean,

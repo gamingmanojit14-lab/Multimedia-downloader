@@ -71,6 +71,7 @@ fun HomeScreen(
     isAdvancedMode: Boolean,
     isScanning: Boolean,
     healthSnapshot: RuntimeHealthSnapshot?,
+    termuxSnapshot: com.example.core.termux.TermuxEnvironmentSnapshot,
     activeDownloads: List<DownloadTaskEntity>,
     recentMedia: List<MediaItemEntity>,
     engines: List<DownloadEngineEntity>,
@@ -82,6 +83,7 @@ fun HomeScreen(
     onToggleMode: (Boolean) -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenEngines: () -> Unit,
+    onOpenTermuxWizard: () -> Unit,
     onOpenTerminal: () -> Unit,
     onRecentMediaClick: (MediaItemEntity) -> Unit
 ) {
@@ -93,6 +95,7 @@ fun HomeScreen(
         animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
         label = "pulse_alpha"
     )
+    val termuxReady = termuxSnapshot.connectionState == com.example.core.termux.TermuxConnectionState.CONNECTED_READY
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
@@ -115,12 +118,14 @@ fun HomeScreen(
                             style = MaterialTheme.typography.headlineMedium,
                             color = MaterialTheme.colorScheme.onBackground
                         )
-                        // Runtime Health Status Dot
+                        // Termux / Native Status Pill
                         Surface(
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             border = BorderStroke(1.dp, extColors.hairlineBorder),
-                            modifier = Modifier.clickable { onOpenEngines() }
+                            modifier = Modifier.clickable {
+                                if (termuxReady) onOpenEngines() else onOpenTermuxWizard()
+                            }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -128,8 +133,8 @@ fun HomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 val dotColor = when {
-                                    healthSnapshot == null -> extColors.warning
-                                    healthSnapshot.isHealthy -> extColors.healthy
+                                    termuxReady -> extColors.healthy
+                                    healthSnapshot?.isHealthy == true -> extColors.warning
                                     else -> extColors.error
                                 }
                                 Box(
@@ -140,7 +145,7 @@ fun HomeScreen(
                                         .background(dotColor)
                                 )
                                 Text(
-                                    text = if (healthSnapshot?.isHealthy == true) "Ready" else "Runtime",
+                                    text = if (termuxReady) "Termux Ready" else "Termux Setup",
                                     style = MonoTextStyles.badge,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -168,7 +173,39 @@ fun HomeScreen(
                 )
             }
 
-            // Advanced mode terminal shortcut
+            // Termux Setup Prompt if not yet connected
+            if (!termuxReady) {
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.large)
+                            .clickable { onOpenTermuxWizard() }
+                            .testTag("home_termux_setup_card"),
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, extColors.hairlineBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Connect External Termux Backend", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "Configure RUN_COMMAND to unlock yt-dlp, FFmpeg, FFprobe & aria2 (Native Kotlin HTTP/HLS stays ready).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(Icons.Rounded.ArrowForward, contentDescription = "Open Termux Setup Wizard", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            // Advanced mode diagnostics shortcut
             if (isAdvancedMode) {
                 item {
                     Surface(
@@ -189,9 +226,9 @@ fun HomeScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Icon(Icons.Rounded.Terminal, contentDescription = null, tint = extColors.accentCyan)
                                 Column {
-                                    Text("Embedded Runtime Terminal", style = MaterialTheme.typography.titleSmall)
+                                    Text("Termux & Workspace Diagnostics", style = MaterialTheme.typography.titleSmall)
                                     Text(
-                                        text = healthSnapshot?.rootPath ?: "/MediaX/runtime",
+                                        text = "mediax://termux-diagnostics",
                                         style = MonoTextStyles.badge,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -199,7 +236,7 @@ fun HomeScreen(
                                     )
                                 }
                             }
-                            Icon(Icons.Rounded.ArrowForward, contentDescription = "Open terminal", modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.ArrowForward, contentDescription = "Open diagnostics", modifier = Modifier.size(18.dp))
                         }
                     }
                 }

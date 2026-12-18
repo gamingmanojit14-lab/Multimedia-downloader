@@ -82,6 +82,18 @@ interface DownloadDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHistory(entry: DownloadHistoryEntity)
 
+    @Query("SELECT * FROM download_history WHERE historyId = :historyId LIMIT 1")
+    suspend fun getHistoryById(historyId: String): DownloadHistoryEntity?
+
+    @Query("UPDATE download_tasks SET mediaStoreUri = :mediaStoreUri, updatedAt = :updatedAt WHERE taskId = :taskId")
+    suspend fun updateTaskMediaStoreUri(taskId: String, mediaStoreUri: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE download_history SET mediaStoreUri = :mediaStoreUri WHERE historyId = :historyId")
+    suspend fun updateHistoryMediaStoreUri(historyId: String, mediaStoreUri: String)
+
+    @Query("UPDATE download_history SET mediaStoreUri = :mediaStoreUri WHERE taskId = :taskId")
+    suspend fun updateHistoryMediaStoreUriByTaskId(taskId: String, mediaStoreUri: String)
+
     @Query("SELECT * FROM download_history ORDER BY completedAt DESC")
     fun observeHistory(): Flow<List<DownloadHistoryEntity>>
 

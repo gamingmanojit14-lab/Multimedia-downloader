@@ -279,13 +279,37 @@ class WebpageMediaScanner(
             }
         }
 
+        // Step B2: Termux yt-dlp extraction when authorized & installed
+        val ytDlpEngine = engineCoordinator.getEngineById("yt-dlp")
+        if (ytDlpEngine.isAvailable()) {
+            onProgress(
+                ScanProgressUpdate(
+                    statusLabel = "Querying Termux yt-dlp extractor…",
+                    progress = 0.72f,
+                    pageTitle = pageTitle
+                )
+            )
+            ytDlpEngine.inspect(validUrl).onSuccess { inspected ->
+                inspected.formats.forEach { fmt ->
+                    val label = if (fmt.isAudioOnly) "Audio" else fmt.resolutionLabel
+                    addCandidate(
+                        fmt.streamUrl,
+                        "${inspected.title} ($label)",
+                        inspected.thumbnailUrl ?: ogImage,
+                        if (fmt.isAudioOnly) MediaCategory.AUDIO else MediaCategory.VIDEO,
+                        if (inspected.isLiveStream) "LIVE" else "yt-dlp"
+                    )
+                }
+            }
+        }
+
         if (discoveredMap.isEmpty()) {
             return@withContext ScanProgressUpdate(
                 statusLabel = "No downloadable media found",
                 progress = 1f,
                 pageTitle = pageTitle,
                 errorMessage = "No public video, audio, or image streams were discovered on $domain.",
-                recoverySuggestion = "Some sites load encrypted DRM blobs or require user login. Try pasting a direct stream URL or enabling Advanced Mode."
+                recoverySuggestion = "Some sites load encrypted DRM blobs or require user login. Try pasting a direct stream URL or enabling Termux yt-dlp."
             ).also { onProgress(it) }
         }
 
